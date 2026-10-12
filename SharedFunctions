@@ -1,0 +1,14 @@
+###Folders and locations
+export SFo="/home/$USER/bin"
+export RFo="/home/$USER/Ressources"
+
+###files to consult or log
+export countFile="$RFo/count"
+export timerLog="$RFo/timers.log"
+export reserveCount="$SFo/reservecount"
+
+###Timers shorthand variables
+export timeCount=$(cat $countFile)
+export timeReserve=$(cat $reserveCount)
+export timeReserveHours=$(( $timeReserve / 3600 ))
+export timeDisplayNicer=$timeCount\ \($timeReserveHours\)

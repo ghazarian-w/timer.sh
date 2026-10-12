@@ -1,0 +1,1 @@
+/home/william/bin/mplayer-with-status.sh
