@@ -3,10 +3,14 @@
 Counts down your entertainment allowance while anything distracting is
 running. It has to be recharged manually.
 
-Everything — daemon, panel status, count editing, app launching — is the
-single self-contained `timer` script. There is no `SharedFunctions`, no
-sibling helper files, and nothing to set up in your environment: copy the
-one file onto your `PATH` and it works.
+Everything — daemon, panel status, count editing, toggles — is the single
+self-contained `timer` script. There is no `SharedFunctions`, no sibling
+helper files, and nothing to set up in your environment: copy the one file
+onto your `PATH` and it works.
+
+The model is one balance of seconds, displayed as `HH:MM:SS`. It counts
+down while you use a distracting app. At zero, normally, the stick arrives.
+In negative mode it just keeps going down into debt instead (see below).
 
 ## Install
 
@@ -22,28 +26,54 @@ different locking scheme.
 
 ```
 timer [run] [-n|--no-close]   Run the daemon. -n: at time-up, warn once and
-                              idle instead of closing apps / prompting.
+                              idle at 0 instead of closing apps / prompting.
 timer status                  One line for a panel (see below).
+timer negative [on|off]       Toggle negative mode (no argument = toggle).
+                              In negative mode the balance goes below zero
+                              with no enforcement. Takes effect immediately,
+                              no daemon restart needed.
 timer toggle-console          Start/stop counting an external console.
 timer stop | restart          Stop / restart the daemon.
-timer add-hours [N]           Add N hours to the reserve (prompts if omitted).
-timer add-seconds [N]         Add N seconds to the reserve (prompts if omitted).
-timer transfer                Move the temporary counter into the reserve.
-timer aside                   Move count + temp + reserve into the reserve, zero the rest.
-timer penalty-hours N         Subtract N hours from the reserve (the ultimatum).
-timer subtract [H M ...]      Subtract H:M entries from the reserve.
-timer launch                  Restart the configured video sorter (edit `launcher=` in timer).
+timer add-hours [N]           Add N hours to the balance (prompts if omitted).
+                              Adding to a negative balance pays off debt first.
+timer add-seconds [N]         Add N seconds to the balance (prompts if omitted).
+timer penalty-hours N         Subtract N hours (the ultimatum). Penalties
+                              clamp at 0: you can't lose time you haven't
+                              earned — debt only comes from negative mode.
+timer subtract [H M ...]      Subtract H:M entries, clamped the same way.
 timer help                    Full help.
 ```
 
-Legacy `ModifyCounts.sh` flags still work: `-t` (transfer), `-a` (aside),
-`-h` (add-hours), `-s` (add-seconds), `-10` / `-100` (penalty-hours 10/100),
-`-m` (subtract). Legacy `timer.sh` flags: `-c` (toggle-console), `-n` (run -n).
+Legacy `ModifyCounts.sh` flags still work: `-h` (add-hours), `-s`
+(add-seconds), `-10` / `-100` (penalty-hours 10/100), `-m` (subtract).
+Legacy `timer.sh` flags: `-c` (toggle-console), `-n` (run -n). The old
+`-t`/`-a` banking commands are gone — there is no reserve/temp anymore,
+just the balance.
 
-Modify commands stop the daemon, edit the counts, and restart it only if it
-was running — so they never surprise-start a daemon you didn't ask for.
+Modify commands stop the daemon, edit the balance, and restart it only if
+it was running — so they never surprise-start a daemon you didn't ask for.
 The numeric forms (`timer add-hours 2`) work without any dialog, which also
 makes them scriptable; without a number they prompt via zenity when available.
+
+## Negative mode
+
+For spending entertainment you haven't earned — say, entertaining a guest.
+Instead of inventing hours you don't have:
+
+```sh
+timer negative on     # guest arrives; the balance may go below zero
+# ... time passes, the balance sinks: 00:10:00, 00:00:00, -00:05:00, -00:20:00
+timer negative off    # enforcement is back at zero
+```
+
+No app gets closed and no recharge dialog ambushes you while negative mode
+is on; the debt just accumulates in the balance. It's recorded honestly and
+permanently, and the hours you earn later pay it off first: `timer
+add-hours 1` against a balance of `-00:20:00` leaves `-00:19:...` worth of
+debt worked off, not a fresh hour to spend. The panel shows a `(negative)`
+marker while the mode is on so the state is never invisible. The mode flag
+lives with the rest of the state (it survives reboots) — flip it off when
+the guest leaves.
 
 ## XFCE panel (genmon)
 
@@ -59,11 +89,10 @@ New command — just this:
 timer status
 ```
 
-It prints e.g. `🎬 Time : 1234 (5)`: an emoji (`🔴` daemon off, `🟡` daemon
-on but nothing counted recently, `🎮` console, `🎬` mplayer/mpv, `▶️`
-YouTube, `🟢` anything else), then the seconds left in the current block
-and the reserve in whole hours in parentheses — the same figures the old
-`$timeDisplayNicer` showed, but always fresh instead of frozen at shell startup.
+It prints e.g. `🎬 Time : 01:23:45`, or `🎮 Time : -00:12:03 (negative)` in
+negative mode. The emoji: `🔴` daemon off, `🟡` daemon on but nothing
+counted recently, `🎮` console, `🎬` mplayer/mpv, `▶️` YouTube, `🟢`
+anything else. Always fresh — no more values frozen at shell startup.
 
 ## How charging works
 
@@ -78,26 +107,37 @@ at the first match, so overlapping detectors (mplayer's window *and* its
 process, say) can no longer bill the same second twice. You only live each
 second once.
 
-When the current block empties, an hour is taken from the reserve. When both
-are empty the app is closed, you're asked how many hours to recharge, and
-the daemon exits if you cancel.
+At zero (normal mode): the app is closed, you're asked how many hours to
+recharge, and the daemon exits if you cancel. In negative mode: nothing,
+the balance just keeps sinking.
 
-## State
+## State — permanent, and never in /tmp
 
-Nothing is read from your environment. Defaults (overridable with
-`TIMER_STATE_DIR` / `TIMER_RUNTIME_DIR`):
+The balance is the thing you work to earn, so it lives in one permanent
+directory, along with everything else timer-owned:
 
-- `~/.local/share/timer/count`, `reservecount`, `tempcount`, `timers.log`
-- `${XDG_RUNTIME_DIR:-/tmp}/timer/timer.pid`, `last_active`,
-  `external_console_tracking.flag`
+```
+~/.local/share/timer/balance                 signed seconds (may go negative)
+~/.local/share/timer/timers.log              every change, logged
+~/.local/share/timer/daemon.log
+~/.local/share/timer/timer.pid, .timer.lock  daemon bookkeeping
+~/.local/share/timer/last_active             panel status input
+~/.local/share/timer/external_console_tracking.flag
+~/.local/share/timer/negative_mode.flag
+```
 
-On first run, the old locations are migrated automatically if the new files
-don't exist yet: `~/Ressources/count`, `~/bin/reservecount`,
-`~/Ressources/timers.log`. Delete the originals once you've confirmed the
-new ones look right.
+Nothing timer-owned is created in `/tmp` — the only `/tmp` path involved is
+mpv's own IPC socket, which mpv creates. Override the location with
+`TIMER_STATE_DIR` if you want it elsewhere; the script refuses to guess if
+neither that, `XDG_DATA_HOME` nor `HOME` is set, rather than falling back
+to somewhere ephemeral. `TIMER_TICK_SECONDS` (default `1`) and
+`TIMER_MPV_SOCKET` (default `/tmp/mpvsocket`) are the only other knobs.
 
-`TIMER_TICK_SECONDS` (default `1`) and `TIMER_MPV_SOCKET` (default
-`/tmp/mpvsocket`) are the only other knobs, and both have defaults.
+Migration: if no `balance` exists yet, the old split files are summed into
+it once — either the short-lived `count` + `reservecount` + `tempcount` in
+the state dir (archived there as `*.bak`) or the original
+`~/Ressources/count` + `~/bin/reservecount` (left in place for you to delete
+after checking). Nothing is dropped; the migration is noted in `timers.log`.
 
 ## Dependencies
 

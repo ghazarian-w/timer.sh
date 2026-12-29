@@ -2,48 +2,61 @@
 # timer — count down your entertainment allowance while anything distracting
 # is running.
 #
-# One self-contained file. It replaces timer.sh + timer-status +
-# ModifyCounts.sh + Launch.sh + SharedFunctions + mplayer-with-status.sh:
-# no sourcing, no environment setup, no sibling files. Copy this one file
-# anywhere on your PATH and it works. Everything it needs is defined below;
-# the documented TIMER_* environment variables are optional overrides only.
+# One self-contained file: daemon, panel status, count editing and toggles.
+# No sourcing, no environment setup, no sibling files. Copy this one file
+# anywhere on your PATH and it works; everything it needs is defined below,
+# and the documented TIMER_* environment variables are optional overrides.
 #
-# Core rule: a tick charges at most once. Detection finds the *first*
-# distracting app that is active and then stops looking, so one second of
-# your life is never billed twice just because two detectors (window +
-# sound, an mpv socket, a running mplayer process, ...) fired at once. It
-# does not matter which app gets blamed for a tick — you only have the one
-# attention span being spent.
+# The model is a single balance of seconds. It counts down while a
+# distracting app is active and displays as HH:MM:SS. One tick is charged at
+# most once, no matter how many detectors fire in the same second — first
+# match wins, because you only live each second once.
+#
+# At zero the stick arrives (app closed, recharge prompt) — unless negative
+# mode is on (`timer negative`): then the balance just goes below zero and
+# keeps accumulating debt, with no enforcement. Negative mode is for
+# entertainment you choose to spend but haven't earned, e.g. entertaining a
+# guest: no invented hours, the debt is recorded honestly, and hours you
+# earn later pay it off first (adding time to a negative balance works off
+# the debt arithmetically).
+#
+# Permanence: the balance is the thing you work to earn, so it never lives
+# in /tmp. In fact nothing timer-owned does — balance, logs, pid, lock and
+# mode flags all live in one state directory (see below). The only /tmp
+# path involved is mpv's own IPC socket, which mpv creates, not us.
 
 # ---------------------------------------------------------------------------
 # Configuration — edit here. Nothing below this block is required from the
-# environment (the old $SFo, $RFo, $freq, $tempCount, $timeDisplayNicer,
-# kill_timer, restart_timer, error_handle and isPaused all live here now).
+# environment.
 # ---------------------------------------------------------------------------
 
-# Where the persistent state lives (counts + logs). Default follows XDG.
-# For an existing install, ~/Ressources/count, ~/bin/reservecount and
-# ~/Ressources/timers.log are migrated automatically on first run.
-state_dir="${TIMER_STATE_DIR:-${XDG_DATA_HOME:-${HOME:-/tmp}/.local/share}/timer}"
-# Where ephemeral runtime files live (pid, lock, last-active, console flag).
-runtime_dir="${TIMER_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/tmp}/timer}"
+# The one state directory: balance, logs, pid, lock, toggle flags.
+# Default follows XDG. Refuses to guess a location if neither
+# TIMER_STATE_DIR, XDG_DATA_HOME nor HOME is set, rather than falling
+# back to somewhere ephemeral.
+if [[ -n ${TIMER_STATE_DIR:-} ]]; then
+    state_dir=$TIMER_STATE_DIR
+elif [[ -n ${XDG_DATA_HOME:-} ]]; then
+    state_dir=$XDG_DATA_HOME/timer
+elif [[ -n ${HOME:-} ]]; then
+    state_dir=$HOME/.local/share/timer
+else
+    state_dir=""
+fi
 
-count_file="$state_dir/count"            # seconds left in the current block
-reserve_file="$state_dir/reservecount"   # seconds banked in reserve
-temp_file="$state_dir/tempcount"         # seconds parked by `timer transfer`
+balance_file="$state_dir/balance"                  # signed seconds; THE count
 log_file="$state_dir/timers.log"
-daemon_log="$state_dir/daemon.log"       # stdout/stderr of a detached daemon
+daemon_log="$state_dir/daemon.log"                 # stdout/stderr of detached daemon
+pid_file="$state_dir/timer.pid"
+lock_file="$state_dir/.timer.lock"
+last_active_file="$state_dir/last_active"          # "<epoch>:<display app>"
+console_flag_file="$state_dir/external_console_tracking.flag"
+negative_mode_file="$state_dir/negative_mode.flag"
 
-pid_file="$runtime_dir/timer.pid"
-lock_file="$runtime_dir/.timer.lock"
-last_active_file="$runtime_dir/last_active"   # "<epoch>:<display app>"
-console_flag_file="$runtime_dir/external_console_tracking.flag"
-
-mpv_socket="${TIMER_MPV_SOCKET:-/tmp/mpvsocket}"  # mpv --input-ipc-server=
-tick_seconds="${TIMER_TICK_SECONDS:-1}"           # was the undefined $freq
-reserve_step=3600           # seconds moved from reserve when the block empties
-max_active_age=90           # status turns yellow after this many quiet seconds
-log_every_seconds=60        # spend-log cadence of the daemon
+mpv_socket="${TIMER_MPV_SOCKET:-/tmp/mpvsocket}"   # mpv --input-ipc-server=
+tick_seconds="${TIMER_TICK_SECONDS:-1}"            # seconds charged per tick
+max_active_age=90          # status turns yellow after this many quiet seconds
+log_every_seconds=60       # spend-log cadence of the daemon
 
 # Apps that count as distracting, in "key|kind|display name" form.
 # kind: name = window title match, class = window class match (both also
@@ -57,10 +70,6 @@ tracked_apps=(
     "prismlauncher|class|Prism Launcher"
     "mangayomi|class|Mangayomi"
 )
-
-# Only used by `timer launch`: your video sorter, which deliberately lives
-# outside timer. Edit this line (or drop `launch`) to point at your copy.
-launcher=(Lecturevids.sh -n)
 
 # ---------------------------------------------------------------------------
 # Small helpers
@@ -83,51 +92,99 @@ resolve_self_path() {
     SELF_PATH=$p
 }
 
-# --- state files -----------------------------------------------------------
-
-ensure_state() {
-    mkdir -p -- "$state_dir" "$runtime_dir" 2>/dev/null || {
-        echo "ERROR: cannot create state dir $state_dir" >&2; return 1
-    }
-    # One-time migration from the old SharedFunctions locations.
-    [[ -f $count_file   ]] || [[ ! -f $HOME/Ressources/count ]]        || cp -- "$HOME/Ressources/count"        "$count_file"   2>/dev/null
-    [[ -f $reserve_file ]] || [[ ! -f $HOME/bin/reservecount ]]        || cp -- "$HOME/bin/reservecount"        "$reserve_file" 2>/dev/null
-    [[ -f $log_file     ]] || [[ ! -f $HOME/Ressources/timers.log ]]   || cp -- "$HOME/Ressources/timers.log"   "$log_file"     2>/dev/null
-    [[ -f $count_file   ]] || printf '0\n' > "$count_file"
-    [[ -f $reserve_file ]] || printf '0\n' > "$reserve_file"
-    [[ -f $temp_file    ]] || printf '0\n' > "$temp_file"
-    [[ -f $log_file     ]] || : > "$log_file"
+# Format signed seconds as HH:MM:SS (hours may exceed 24; negatives get "-").
+format_duration() {  # $1 = signed seconds (default: $balance_seconds)
+    local s=${1:-$balance_seconds} sign=""
+    if (( s < 0 )); then sign="-"; s=$((-s)); fi
+    printf '%s%02d:%02d:%02d' "$sign" "$((s / 3600))" "$(((s % 3600) / 60))" "$((s % 60))"
 }
 
-# Read a count file into $READ_VALUE, sanitised to a non-negative integer.
-read_count_file() {
+# --- state files -----------------------------------------------------------
+
+# Read a file holding a signed integer into $READ_VALUE (0 if absent/invalid).
+# Normalises things like "08" and "-0" so later arithmetic can't trip on them.
+read_signed_file() {
     READ_VALUE=0
     [[ -f $1 ]] || return 0
-    local raw
+    local raw sign="" digits
     raw=$(<"$1") 2>/dev/null || return 0
     raw=${raw//[[:space:]]/}
-    [[ $raw =~ ^[0-9]+$ ]] && READ_VALUE=$raw
+    [[ $raw =~ ^-?[0-9]+$ ]] || return 0
+    if [[ $raw == -* ]]; then sign="-"; digits=${raw#-}; else digits=$raw; fi
+    local v=$((10#$digits))
+    READ_VALUE=$sign$v
     return 0
 }
 
-read_counts() {
-    read_count_file "$count_file";   count_seconds=$READ_VALUE
-    read_count_file "$reserve_file"; reserve_seconds=$READ_VALUE
-    read_count_file "$temp_file";    temp_seconds=$READ_VALUE
+read_balance() {
+    read_signed_file "$balance_file"
+    balance_seconds=$READ_VALUE
 }
 
-# Write a count file atomically-ish (tempfile + rename) so a kill mid-write
-# cannot leave a half-written count behind.
-write_count_file() {  # $1 = path, $2 = non-negative integer value
+read_negative_mode() {
+    negative_mode_on=0
+    [[ -f $negative_mode_file ]] && negative_mode_on=1
+    return 0
+}
+
+# Write a state file atomically-ish (tempfile + rename) so a kill mid-write
+# cannot leave a half-written balance behind.
+write_state_file() {  # $1 = path, $2 = value
     local tmp="$1.tmp.$$"
     printf '%s\n' "$2" > "$tmp" && mv -- "$tmp" "$1"
 }
 
-reserve_hours() { printf '%s' "$((reserve_seconds / 3600))"; }
-
 log_action() {
-    printf '[%s] Count: %s (%s) %s\n' "$(date '+%F %T')" \
-        "$count_seconds" "$(reserve_hours)" "$*" >> "$log_file"
+    printf '[%s] Balance: %s %s\n' "$(date '+%F %T')" \
+        "$(format_duration)" "$*" >> "$log_file"
+}
+
+# One-time migration into the single balance file, from either the old
+# SharedFunctions layout (~/Ressources/count + ~/bin/reservecount) or the
+# short-lived split layout (count/reservecount/tempcount in the state dir).
+# Whatever the old files held is summed, never dropped; split-layout files
+# are archived as *.bak next to the balance. Runs only if no balance exists.
+migrate_balance() {
+    [[ -f $balance_file ]] && return 0
+    local count_f="" reserve_f="" temp_f="" from_state=0 total=0
+    if [[ -f $state_dir/count || -f $state_dir/reservecount || -f $state_dir/tempcount ]]; then
+        count_f=$state_dir/count; reserve_f=$state_dir/reservecount; temp_f=$state_dir/tempcount
+        from_state=1
+    elif [[ -f $HOME/Ressources/count || -f $HOME/bin/reservecount ]]; then
+        count_f=$HOME/Ressources/count; reserve_f=$HOME/bin/reservecount
+        [[ -f $HOME/Ressources/tempcount ]] && temp_f=$HOME/Ressources/tempcount
+    else
+        write_state_file "$balance_file" 0
+        return 0
+    fi
+    local c=0 r=0 t=0 f
+    [[ -f $count_f  ]] && { read_signed_file "$count_f";  c=$READ_VALUE; }
+    [[ -f $reserve_f ]] && { read_signed_file "$reserve_f"; r=$READ_VALUE; }
+    [[ -n $temp_f && -f $temp_f ]] && { read_signed_file "$temp_f"; t=$READ_VALUE; }
+    total=$((c + r + t))
+    write_state_file "$balance_file" "$total"
+    if (( from_state )); then
+        for f in "$state_dir/count" "$state_dir/reservecount" "$state_dir/tempcount"; do
+            [[ -f $f ]] && mv -f -- "$f" "$f.bak"
+        done
+    fi
+    printf '[%s] Balance: %s migrated count(%s)+reserve(%s)+temp(%s) into balance (%ss)\n' \
+        "$(date '+%F %T')" "$(format_duration "$total")" "$c" "$r" "$t" "$total" >> "$log_file"
+}
+
+ensure_state() {
+    [[ -n $state_dir ]] || {
+        echo "ERROR: cannot determine a state directory (set HOME, XDG_DATA_HOME or TIMER_STATE_DIR)" >&2
+        return 1
+    }
+    mkdir -p -- "$state_dir" 2>/dev/null || {
+        echo "ERROR: cannot create state dir $state_dir" >&2; return 1
+    }
+    # Migrate the old log location once, then make sure the log exists
+    # (migrate_balance appends its note to it).
+    [[ -f $log_file ]] || [[ ! -f $HOME/Ressources/timers.log ]] || cp -- "$HOME/Ressources/timers.log" "$log_file" 2>/dev/null
+    [[ -f $log_file ]] || : > "$log_file"
+    migrate_balance
 }
 
 # --- dialogs (zenity when available, never fatal when it is not) ----------
@@ -148,7 +205,7 @@ warn_ultimatum() {  # $1 = hours about to be removed (the -10/-100 warnings)
         --text="$1 heures de watch time seront retirées au compteur." 2>/dev/null || true
 }
 
-# --- daemon lifecycle (was: kill_timer / restart_timer in your environment)
+# --- daemon lifecycle --------------------------------------------------------
 
 daemon_pid() {
     [[ -f $pid_file ]] || return 1
@@ -158,16 +215,17 @@ daemon_pid() {
     printf '%s' "$pid"
 }
 
-# Running = pidfile pid alive, or (fallback) the flock lock is held. This is
-# also what `timer status` used to probe with `flock -n ... -c true`.
+# Running = the flock lock is held (authoritative; a stale pidfile after a
+# reboot can't fake it). Falls back to the pidfile only if flock is missing.
 is_daemon_running() {
-    local pid
-    if pid=$(daemon_pid) && [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
-        return 0
+    [[ -n $state_dir ]] || return 1
+    if have flock; then
+        mkdir -p -- "$state_dir" 2>/dev/null
+        flock -n "$lock_file" -c true 2>/dev/null && return 1 || return 0
     fi
-    have flock || return 1
-    mkdir -p -- "$runtime_dir" 2>/dev/null
-    flock -n "$lock_file" -c true 2>/dev/null && return 1 || return 0
+    local pid
+    pid=$(daemon_pid) || return 1
+    kill -0 "$pid" 2>/dev/null
 }
 
 stop_daemon() {
@@ -197,6 +255,7 @@ stop_daemon() {
 start_daemon() {
     ensure_state || return 1
     is_daemon_running && return 0
+    rm -f -- "$pid_file"   # stale pidfile from a previous life
     nohup "$SELF_PATH" run </dev/null >>"$daemon_log" 2>&1 &
     local pid=$! i
     for i in $(seq 1 30); do
@@ -209,7 +268,7 @@ start_daemon() {
     return 1
 }
 
-# --- detection -------------------------------------------------------------
+# --- detection ---------------------------------------------------------------
 # detect_app sets $detected_key/$display_app and returns 0 if anything
 # distracting is active. First match wins; the caller charges once per tick.
 
@@ -229,11 +288,10 @@ is_mpv_playing() {
     [[ $status == "false" ]]
 }
 
-# Replacement for the old isPaused from mplayer-with-status.sh (that file was
-# an absolute symlink to /home/william/bin/... and is gone). mplayer exposes
-# no queryable socket here, so audibility stands in for "not paused": a
-# paused mplayer is silent, a playing one makes a sink RUNNING. If you run
-# mplayer through your own wrapper with a control fifo, probe it here.
+# mplayer exposes no queryable socket here, so audibility stands in for
+# "not paused": a paused mplayer is silent, a playing one makes a sink
+# RUNNING. If you run mplayer through your own wrapper with a control
+# fifo, probe it here instead.
 is_mplayer_playing() {
     pgrep -x mplayer >/dev/null 2>&1 || return 1
     is_there_sound
@@ -241,7 +299,7 @@ is_mplayer_playing() {
 
 detect_app() {
     detected_key=""; display_app=""
-    local sound_checked=0 sound_running=0 entry key kind name
+    local entry key kind name
 
     # 1. Explicit external-console toggle (`timer toggle-console`).
     if [[ -f $console_flag_file ]]; then
@@ -254,25 +312,20 @@ detect_app() {
     fi
 
     # 3. Visible tracked windows that are also audible.
-    if have xdotool; then
-        if is_there_sound; then sound_running=1; fi
-        sound_checked=1
-        if (( sound_running )); then
-            for entry in "${tracked_apps[@]}"; do
-                IFS='|' read -r key kind name <<< "$entry"
-                case $kind in
-                    name)  xdotool search --onlyvisible --limit 1 --name  "$key" getwindowpid >/dev/null 2>&1 &&
-                            { detected_key=$key; display_app=$name; return 0; } ;;
-                    class) xdotool search --onlyvisible --limit 1 --class "$key" getwindowpid >/dev/null 2>&1 &&
-                            { detected_key=$key; display_app=$name; return 0; } ;;
-                esac
-            done
-        fi
+    if have xdotool && is_there_sound; then
+        for entry in "${tracked_apps[@]}"; do
+            IFS='|' read -r key kind name <<< "$entry"
+            case $kind in
+                name)  xdotool search --onlyvisible --limit 1 --name  "$key" getwindowpid >/dev/null 2>&1 &&
+                        { detected_key=$key; display_app=$name; return 0; } ;;
+                class) xdotool search --onlyvisible --limit 1 --class "$key" getwindowpid >/dev/null 2>&1 &&
+                        { detected_key=$key; display_app=$name; return 0; } ;;
+            esac
+        done
     fi
 
     # 4. Fallback: a running, playing mplayer (e.g. no visible window match).
-    #    This is a fallback in the same single detection pass — NOT a second
-    #    charge on top of step 3, which is how mplayer used to be billed twice.
+    #    Same single detection pass — NOT a second charge on top of step 3.
     if is_mplayer_playing; then
         detected_key="mplayer"; display_app="MPlayer"; return 0
     fi
@@ -280,34 +333,30 @@ detect_app() {
     return 1
 }
 
-# --- spending --------------------------------------------------------------
+# --- spending ----------------------------------------------------------------
 
-# Charge one tick. Returns 1 when the block is empty and the reserve cannot
-# refill it (time up). Writes counts and logs a reserve transfer at once,
-# otherwise logs the spend every log_every_seconds.
+# Charge one tick. Returns 1 only at time-up in normal mode: balance at/below
+# zero with negative mode off. In negative mode the balance just keeps
+# sinking below zero — that is the point of the mode.
 spend_tick() {
-    count_seconds=$((count_seconds - tick_seconds))
-    local moved_from_reserve=0
-    while (( count_seconds <= 0 && reserve_seconds >= reserve_step )); do
-        reserve_seconds=$((reserve_seconds - reserve_step))
-        count_seconds=$((count_seconds + reserve_step))
-        moved_from_reserve=1
-    done
-    if (( count_seconds <= 0 )); then
-        count_seconds=0
-        write_count_file "$count_file"   "$count_seconds"
-        write_count_file "$reserve_file" "$reserve_seconds"
+    balance_seconds=$((balance_seconds - tick_seconds))
+    if (( balance_seconds > 0 )); then
+        write_state_file "$balance_file" "$balance_seconds"
+    elif (( negative_mode_on )); then
+        write_state_file "$balance_file" "$balance_seconds"
+    else
+        balance_seconds=0
+        write_state_file "$balance_file" 0
         return 1
-    fi
-    write_count_file "$count_file"   "$count_seconds"
-    write_count_file "$reserve_file" "$reserve_seconds"
-    if (( moved_from_reserve )); then
-        log_action "Took ${reserve_step}s from reserve for $display_app"
     fi
     seconds_since_log=$((seconds_since_log + tick_seconds))
     if (( seconds_since_log >= log_every_seconds )); then
         seconds_since_log=$((seconds_since_log - log_every_seconds))
-        log_action "Removed ${log_every_seconds}s for $display_app"
+        if (( negative_mode_on && balance_seconds <= 0 )); then
+            log_action "Removed ${log_every_seconds}s for $display_app (negative mode)"
+        else
+            log_action "Removed ${log_every_seconds}s for $display_app"
+        fi
     fi
     return 0
 }
@@ -353,20 +402,19 @@ close_tracked_app() {
     esac
 }
 
-# After time-up (and closing the app): ask how many hours to recharge. This
-# replaces the old `exec ModifyCounts.sh -h`, which swapped the daemon out
-# for a dialog and relied on restart_timer to bring it back. Returns 1 if
-# the user cancels / enters nothing usable — the daemon then exits cleanly.
+# After time-up (and closing the app): ask how many hours to recharge.
+# Returns 1 if the user cancels / enters nothing usable — the daemon then
+# exits cleanly with the balance at zero.
 prompt_recharge_hours() {
     local hours
-    hours=$(prompt_entry "Timer" "Time is up. Enter hours to add to the reserve:") || return 1
+    hours=$(prompt_entry "Timer" "Time is up. Enter hours to add to the balance:") || return 1
     is_uint "$hours" || { log_action "Recharge refused (invalid input: $hours)"; return 1; }
     hours=$(to_int "$hours")
     (( hours > 0 )) || return 1
-    read_counts  # refresh in case anything changed while the dialog was up
-    reserve_seconds=$((reserve_seconds + hours * 3600))
-    write_count_file "$reserve_file" "$reserve_seconds"
-    log_action "ADDED $((hours * 3600)) : $reserve_seconds (Reserve)"
+    read_balance  # refresh in case anything changed while the dialog was up
+    balance_seconds=$((balance_seconds + hours * 3600))
+    write_state_file "$balance_file" "$balance_seconds"
+    log_action "ADDED $((hours * 3600))s"
     return 0
 }
 
@@ -375,8 +423,7 @@ run_daemon() {  # $1 = 1 for --no-close (-n): warn once, never close apps
     ensure_state || exit 1
     is_uint "$tick_seconds" && (( tick_seconds >= 1 )) || tick_seconds=1
 
-    # Single instance: hold the lock for our whole lifetime. The old script
-    # took the lock non-fatally and a second daemon would double-charge too.
+    # Single instance: hold the lock for our whole lifetime.
     exec 200>"$lock_file"
     if have flock; then
         flock -n 200 || { echo "timer: already running (pid $(daemon_pid 2>/dev/null))" >&2; exit 1; }
@@ -391,7 +438,8 @@ run_daemon() {  # $1 = 1 for --no-close (-n): warn once, never close apps
 
     while true; do
         sleep "$tick_seconds"
-        read_counts
+        read_balance
+        read_negative_mode
         detect_app || continue
 
         printf '%s:%s\n' "$(date +%s)" "$display_app" > "$last_active_file"
@@ -401,10 +449,10 @@ run_daemon() {  # $1 = 1 for --no-close (-n): warn once, never close apps
             continue
         fi
 
-        # Time up: block empty, reserve cannot refill it.
+        # Time up (normal mode only — negative mode never reaches here).
         if (( no_close )); then
             if (( ! timeup_notified )); then
-                log_action "No time or reserve left for $display_app. Enforcing stop suppressed (-n)."
+                log_action "No time left for $display_app. Enforcing stop suppressed (-n)."
                 if have_zenity; then
                     zenity --warning --timeout=10 --title="Time Limit Reached" \
                         --text="You've exceeded your allowed time for $display_app." 2>/dev/null || true
@@ -414,7 +462,7 @@ run_daemon() {  # $1 = 1 for --no-close (-n): warn once, never close apps
             continue
         fi
 
-        log_action "No time or reserve left for $display_app. Enforcing stop."
+        log_action "No time left for $display_app. Enforcing stop."
         close_tracked_app
         if prompt_recharge_hours; then
             timeup_notified=0
@@ -429,10 +477,11 @@ run_daemon() {  # $1 = 1 for --no-close (-n): warn once, never close apps
 # Subcommands
 # ---------------------------------------------------------------------------
 
-cmd_status() {  # the XFCE/genmon one-liner: "<emoji> Time : <count> (<reserve hours>)"
+cmd_status() {  # the XFCE/genmon one-liner: "<emoji> Time : HH:MM:SS [(negative)]"
     ensure_state || return 1
-    read_counts
-    local emoji='' rc=0 line='' ts='' app='' age=0
+    read_balance
+    read_negative_mode
+    local emoji='' rc=0 line='' ts='' app='' age=0 neg_suffix=""
     if ! is_daemon_running; then
         emoji='🔴'; rc=1
     elif [[ ! -f $last_active_file ]]; then
@@ -453,7 +502,8 @@ cmd_status() {  # the XFCE/genmon one-liner: "<emoji> Time : <count> (<reserve h
             esac
         fi
     fi
-    printf '%s Time : %s (%s)\n' "$emoji" "$count_seconds" "$(reserve_hours)"
+    (( negative_mode_on )) && neg_suffix=" (negative)"
+    printf '%s Time : %s%s\n' "$emoji" "$(format_duration)" "$neg_suffix"
     return $rc
 }
 
@@ -470,7 +520,24 @@ cmd_toggle_console() {  # was `timer.sh -c`
     return 0
 }
 
+cmd_negative() {  # `timer negative [on|off]` — toggle if no argument given
+    ensure_state || return 1
+    case ${1:-toggle} in
+        on|1|--on)       : > "$negative_mode_file" ;;
+        off|0|--off)     rm -f -- "$negative_mode_file" ;;
+        toggle|"")       if [[ -f $negative_mode_file ]]; then rm -f -- "$negative_mode_file"; else : > "$negative_mode_file"; fi ;;
+        *) echo "Usage: timer negative [on|off]" >&2; return 2 ;;
+    esac
+    if [[ -f $negative_mode_file ]]; then
+        notify_info "Negative mode ON: the balance may go below zero. No enforcement at zero."
+    else
+        notify_info "Negative mode OFF: enforcement returns at zero."
+    fi
+    return 0
+}
+
 cmd_stop() {
+    ensure_state || return 1
     if is_daemon_running; then
         stop_daemon && echo "timer stopped" || { echo "timer: failed to stop" >&2; return 1; }
     else
@@ -480,33 +547,19 @@ cmd_stop() {
 }
 
 cmd_restart() {
+    ensure_state || return 1
     stop_daemon
     sleep 0.2
     start_daemon && { echo "timer restarted (pid $(daemon_pid))"; return 0; }
     return 1
 }
 
-cmd_launch() {  # was Launch.sh: restart the video sorter from scratch
-    pkill -x mpv 2>/dev/null || true
-    pkill -f 'Lecturevids\.sh' 2>/dev/null || true
-    pkill -f 'Trieur' 2>/dev/null || true
-    sleep 0.3
-    local bin=${launcher[0]}
-    if [[ $bin == */* ]]; then
-        [[ -x $bin ]] || { echo "ERROR: launcher not executable: $bin (edit the launcher= setting in timer)" >&2; return 1; }
-    else
-        have "$bin" || { echo "ERROR: launcher not found on PATH: $bin (edit the launcher= setting in timer)" >&2; return 1; }
-    fi
-    "${launcher[@]}" >/dev/null 2>&1 &
-    echo "launched: ${launcher[*]} (pid $!)"
-    return 0
-}
-
-# --- modify counts ---------------------------------------------------------
+# --- modify the balance ------------------------------------------------------
 # Each _*_impl validates everything before writing anything, and runs via
 # run_modify, which stops the daemon first and restarts it afterwards if it
-# was running — the old kill_timer/restart_timer pair, now built in. That
-# means: if the daemon was not running, a modify command will NOT start one.
+# was running. Adding time to a negative balance pays off the debt first;
+# penalties/subtractions clamp at zero (you can't lose time you haven't
+# earned — debt only accumulates through negative mode).
 
 run_modify() {
     local was_running=0 rc=0
@@ -533,56 +586,45 @@ resolve_uint_operand() {  # $1 = value-or-empty, $2 = prompt text
 
 _add_hours_impl() {
     resolve_uint_operand "${1:-}" "Enter a duration for the increase in hours." || return $?
-    read_counts
+    read_balance
     local delta=$((RESOLVED_UINT * 3600))
-    reserve_seconds=$((reserve_seconds + delta))
-    write_count_file "$reserve_file" "$reserve_seconds"
-    log_action "ADDED $delta : $reserve_seconds (Reserve)"
+    balance_seconds=$((balance_seconds + delta))
+    write_state_file "$balance_file" "$balance_seconds"
+    log_action "ADDED ${delta}s"
 }
 
 _add_seconds_impl() {
     resolve_uint_operand "${1:-}" "Enter a duration for the increase in seconds." || return $?
-    read_counts
-    reserve_seconds=$((reserve_seconds + RESOLVED_UINT))
-    write_count_file "$reserve_file" "$reserve_seconds"
-    log_action "ADDED $RESOLVED_UINT : $reserve_seconds (Reserve)"
+    read_balance
+    balance_seconds=$((balance_seconds + RESOLVED_UINT))
+    write_state_file "$balance_file" "$balance_seconds"
+    log_action "ADDED ${RESOLVED_UINT}s"
 }
 
-_transfer_impl() {  # -t: bank the temporary counter into the reserve
-    read_counts
-    local temp=$temp_seconds
-    reserve_seconds=$((reserve_seconds + temp))
-    write_count_file "$reserve_file" "$reserve_seconds"
-    temp_seconds=0
-    write_count_file "$temp_file" 0
-    log_action "Added temporary counter to reserve : $temp : $reserve_seconds"
-}
-
-_aside_impl() {  # -a: put everything aside into the reserve, zero the rest
-    read_counts
-    reserve_seconds=$((count_seconds + temp_seconds + reserve_seconds))
-    write_count_file "$reserve_file" "$reserve_seconds"
-    write_count_file "$count_file" 0
-    write_count_file "$temp_file" 0
-    log_action "Put count aside : 0 ($reserve_seconds)"
+# Shared tail of penalty/subtract: remove up to $1 seconds, clamped so the
+# balance never drops below zero through a penalty. $2 = log verb phrase.
+_subtract_clamped() {
+    local requested=$1 verb=$2 removed
+    read_balance
+    removed=$requested
+    (( balance_seconds > 0 && removed > balance_seconds )) && removed=$balance_seconds
+    (( balance_seconds <= 0 )) && removed=0
+    balance_seconds=$((balance_seconds - removed))
+    write_state_file "$balance_file" "$balance_seconds"
+    if (( removed < requested )); then
+        log_action "$verb $removed (requested $requested, clamped)"
+    else
+        log_action "$verb $requested"
+    fi
 }
 
 _penalty_hours_impl() {  # -10 / -100 / penalty-hours N: the ultimatum
     [[ $# -ge 1 ]] || { echo "ERROR: penalty-hours needs a number of hours" >&2; return 2; }
     is_uint "$1" || { echo "ERROR: expected a non-negative integer, got: $1" >&2; return 2; }
-    local hours requested removed
+    local hours requested
     hours=$(to_int "$1"); requested=$((hours * 3600))
     warn_ultimatum "$hours"
-    read_counts
-    removed=$requested
-    (( removed > reserve_seconds )) && removed=$reserve_seconds   # clamp at 0
-    reserve_seconds=$((reserve_seconds - removed))
-    write_count_file "$reserve_file" "$reserve_seconds"
-    if (( removed < requested )); then
-        log_action "Lost $removed (requested $requested, clamped at 0) : $reserve_seconds (Reserve)"
-    else
-        log_action "Lost $requested : $reserve_seconds (Reserve)"
-    fi
+    _subtract_clamped "$requested" "Lost"
 }
 
 _subtract_impl() {  # -m: repeatedly prompt "hours / minutes" and subtract the lot
@@ -608,16 +650,7 @@ _subtract_impl() {  # -m: repeatedly prompt "hours / minutes" and subtract the l
             total=$((total + $(to_int "$h") * 3600 + $(to_int "$m") * 60))
         done
     fi
-    read_counts
-    local removed=$total
-    (( removed > reserve_seconds )) && removed=$reserve_seconds   # clamp at 0
-    reserve_seconds=$((reserve_seconds - removed))
-    write_count_file "$reserve_file" "$reserve_seconds"
-    if (( removed < total )); then
-        log_action "REMOVED $removed (requested $total, clamped at 0) : $reserve_seconds (Reserve)"
-    else
-        log_action "REMOVED $total : $reserve_seconds (Reserve)"
-    fi
+    _subtract_clamped "$total" "REMOVED"
 }
 
 # ---------------------------------------------------------------------------
@@ -628,34 +661,37 @@ usage() {
     cat <<'EOF'
 timer — charge your entertainment allowance while anything distracting runs.
 One second lived is charged once, no matter how many apps are open.
+The balance counts down (and can count below zero, see negative mode).
 
 Usage:
   timer [run] [-n|--no-close]   Run the daemon (foreground). -n: never close
-                                apps at time-up, just warn once and idle.
-  timer status                  One line for a panel: "<emoji> Time : N (H)".
+                                apps at time-up, just warn once and idle at 0.
+  timer status                  One line for a panel: "<emoji> Time : HH:MM:SS".
                                 XFCE genmon command:  timer status
+  timer negative [on|off]       Toggle/use negative mode: let the balance go
+                                below zero (guest time, debt tracked honestly,
+                                no enforcement at zero). No argument = toggle.
   timer toggle-console          Start/stop counting an external console (-c).
   timer stop | restart          Stop / restart the daemon.
-  timer add-hours [N]           Add N hours to the reserve (prompts if omitted).
-  timer add-seconds [N]         Add N seconds to the reserve (prompts if omitted).
-  timer transfer                Move the temporary counter into the reserve.
-  timer aside                   Move count+temp+reserve into reserve, zero the rest.
-  timer penalty-hours N         Subtract N hours from the reserve (ultimatum).
-  timer subtract [H M ...]      Subtract H:M entries from the reserve
-                                (prompts repeatedly if no pairs are given).
-  timer launch                  Restart the configured video sorter (see launcher=).
+  timer add-hours [N]           Add N hours to the balance (prompts if omitted).
+                                Adding to a negative balance pays off debt first.
+  timer add-seconds [N]         Add N seconds to the balance (prompts if omitted).
+  timer penalty-hours N         Subtract N hours from the balance (ultimatum,
+                                clamped at 0 — penalties can't create debt).
+  timer subtract [H M ...]      Subtract H:M entries from the balance,
+                                clamped at 0 (prompts repeatedly if no pairs).
   timer help                    This text.
 
-Legacy ModifyCounts.sh aliases still work: -t = transfer, -a = aside,
--h = add-hours, -s = add-seconds, -10/-100 = penalty-hours 10/100, -m = subtract.
-Legacy timer.sh aliases: -c = toggle-console, -n = run -n.
+Legacy ModifyCounts.sh aliases still work: -h = add-hours, -s = add-seconds,
+-10/-100 = penalty-hours 10/100, -m = subtract. (The old -t/-a banking
+commands are gone with the reserve they fed.) Legacy timer.sh aliases:
+-c = toggle-console, -n = run -n.
 
-State (override with TIMER_STATE_DIR / TIMER_RUNTIME_DIR):
-  ~/.local/share/timer/{count,reservecount,tempcount,timers.log}
-  ${XDG_RUNTIME_DIR:-/tmp}/timer/{timer.pid,last_active,external_console_tracking.flag}
-Old ~/Ressources/count, ~/bin/reservecount and ~/Ressources/timers.log are
-migrated automatically on first run. TIMER_TICK_SECONDS (default 1) and
-TIMER_MPV_SOCKET (default /tmp/mpvsocket) may also be set; nothing is required.
+State (override with TIMER_STATE_DIR) — everything, permanently, in one dir:
+  ~/.local/share/timer/balance        signed seconds, may be negative
+  ~/.local/share/timer/timers.log, daemon.log, timer.pid, last_active, flags
+Nothing timer-owned lives in /tmp. TIMER_TICK_SECONDS (default 1) and
+TIMER_MPV_SOCKET (default /tmp/mpvsocket) may also be set; nothing required.
 EOF
 }
 
@@ -679,13 +715,11 @@ main() {
         -n|--no-close)          run_daemon 1 ;;
         status)                 cmd_status ;;
         -c|--console|toggle-console) cmd_toggle_console ;;
+        negative|negative-mode) shift || true; cmd_negative "${1:-}" ;;
         stop)                   cmd_stop ;;
         restart)                cmd_restart ;;
-        launch)                 cmd_launch ;;
         add-hours|-h)           shift || true; run_modify _add_hours_impl "$@" ;;
         add-seconds|-s)         shift || true; run_modify _add_seconds_impl "$@" ;;
-        transfer|-t)            run_modify _transfer_impl ;;
-        aside|-a)               run_modify _aside_impl ;;
         penalty-hours)          shift || true; run_modify _penalty_hours_impl "$@" ;;
         -10)                    run_modify _penalty_hours_impl 10 ;;
         -100)                   run_modify _penalty_hours_impl 100 ;;
