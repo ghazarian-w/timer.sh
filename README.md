@@ -93,7 +93,8 @@ timer status
 ```
 
 It prints e.g. `🎬 Time : 01:23:45`, or `🎮 Time : -00:12:03 (negative)` in
-negative mode. The emoji: `🔴` daemon off, `🟡` daemon on but nothing
+negative mode. (The output starts with a space so the emoji doesn't stick
+to the panel edge.) The emoji: `🔴` daemon off, `🟡` daemon on but nothing
 counted recently, `🎮` console, `🎬` mplayer/mpv, `▶️` YouTube, `🟢`
 anything else. Always fresh — no more values frozen at shell startup.
 
@@ -104,6 +105,14 @@ is active: a visible, audible tracked window (mGBA, YouTube, mplayer,
 MangaYouKnow, Steam, Prism Launcher, Mangayomi — edit `tracked_apps=` in
 the script), a playing mpv (via its `/tmp/mpvsocket` IPC), a playing
 mplayer process, or the external-console flag (`timer toggle-console`).
+
+YouTube is stricter than "window open + any sound": it counts only while a
+video is actually playing, as reported by the browser over MPRIS
+(`playerctl` or `gdbus`). A paused YouTube tab with music playing on the
+side no longer charges you, and a playing-but-muted video still counts. If
+MPRIS is unavailable (no tool, no session bus, or the browser publishes no
+player), it falls back to the old visible-window-plus-sound check. The
+browser window must still be visible, as before.
 
 It doesn't matter which app a given second is blamed on — detection stops
 at the first match, so overlapping detectors (mplayer's window *and* its
@@ -146,7 +155,8 @@ after checking). Nothing is dropped; the migration is noted in `timers.log`.
 
 Bash, plus coreutils/util-linux basics (`flock`, `pgrep`/`pkill`). Optional
 tools enable their detector/dialog and degrade gracefully without them:
-`xdotool` (window matching/closing), `socat` + `jq` (mpv pause state),
+`xdotool` (window matching/closing), `playerctl` or `gdbus` (real
+YouTube playing state over MPRIS), `socat` + `jq` (mpv pause state),
 `pactl` (sound check — a paused app is silent), `zenity` (dialogs; without
 it, messages go to stdout/stderr and prompts are unavailable). X11 assumed
 when window matching is used.

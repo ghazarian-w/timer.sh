@@ -60,10 +60,12 @@ log_every_seconds=60       # spend-log cadence of the daemon
 
 # Apps that count as distracting, in "key|kind|display name" form.
 # kind: name = window title match, class = window class match (both also
-# require audible sound, so a paused/muted window does not charge you).
+# require audible sound, so a paused/muted window does not charge you);
+# youtube = title match plus an actually-playing MPRIS player (see
+# is_youtube_playing), falling back to title+sound when that is unknown.
 tracked_apps=(
     "mgba|name|mGBA"
-    " - Youtube|name|YouTube"
+    " - Youtube|youtube|YouTube"
     "mplayer|class|MPlayer"
     "MangaYouKnow|name|MangaYouKnow"
     "steam|class|Steam"
@@ -296,6 +298,63 @@ is_mpv_playing() {
     [[ $status == "false" ]]
 }
 
+# Is a YouTube video actually playing (not merely open/paused)? Browsers
+# publish media players over MPRIS (org.mpris.MediaPlayer2.*) with a real
+# PlaybackStatus and the media URL, so ask them directly: a paused YouTube
+# tab plus music playing elsewhere must not charge you, and a playing but
+# muted video still counts on its own merits.
+# Returns 0 = YouTube player Playing, 1 = a YouTube player exists but is
+# paused/stopped, 2 = unknown (no MPRIS tooling, no session bus, or no
+# YouTube player found — caller falls back to the old window+sound check).
+is_youtube_playing() {
+    local players="" names="" p="" name="" url="" meta="" out="" status="" found=0
+
+    if have playerctl; then
+        players=$(playerctl -l 2>/dev/null || true)
+        [[ -n $players ]] || return 2
+        while IFS= read -r p; do
+            [[ -n $p ]] || continue
+            url=$(playerctl -p "$p" metadata xesam:url 2>/dev/null || true)
+            case $url in
+                *youtube.com/*|*youtu.be/*)
+                    found=1
+                    status=$(playerctl -p "$p" status 2>/dev/null || true)
+                    [[ $status == "Playing" ]] && return 0
+                    ;;
+            esac
+        done <<< "$players"
+        (( found )) && return 1 || return 2
+    fi
+
+    if have gdbus; then
+        names=$(gdbus call --session --dest org.freedesktop.DBus \
+                --object-path /org/freedesktop/DBus \
+                --method org.freedesktop.DBus.ListNames 2>/dev/null \
+              | grep -oE 'org\.mpris\.MediaPlayer2\.[A-Za-z0-9_.]+' | sort -u || true)
+        [[ -n $names ]] || return 2
+        for name in $names; do
+            meta=$(gdbus call --session --dest "$name" \
+                   --object-path /org/mpris/MediaPlayer2 \
+                   --method org.freedesktop.DBus.Properties.Get \
+                   org.mpris.MediaPlayer2.Player Metadata 2>/dev/null || true)
+            case $meta in
+                *youtube.com/*|*youtu.be/*)
+                    found=1
+                    out=$(gdbus call --session --dest "$name" \
+                          --object-path /org/mpris/MediaPlayer2 \
+                          --method org.freedesktop.DBus.Properties.Get \
+                          org.mpris.MediaPlayer2.Player PlaybackStatus 2>/dev/null || true)
+                    status=$(printf '%s' "$out" | grep -oE '"(Playing|Paused|Stopped)"' | head -n 1 | tr -d '"' || true)
+                    [[ $status == "Playing" ]] && return 0
+                    ;;
+            esac
+        done
+        (( found )) && return 1 || return 2
+    fi
+
+    return 2
+}
+
 # mplayer exposes no queryable socket here, so audibility stands in for
 # "not paused": a paused mplayer is silent, a playing one makes a sink
 # RUNNING. If you run mplayer through your own wrapper with a control
@@ -307,7 +366,7 @@ is_mplayer_playing() {
 
 detect_app() {
     detected_key=""; display_app=""
-    local entry key kind name
+    local entry key kind name sound_running=-1 yt_rc=0
 
     # 1. Explicit external-console toggle (`timer toggle-console`).
     if [[ -f $console_flag_file ]]; then
@@ -319,15 +378,36 @@ detect_app() {
         detected_key="mpv"; display_app="MPV"; return 0
     fi
 
-    # 3. Visible tracked windows that are also audible.
-    if have xdotool && is_there_sound; then
+    # 3. Visible tracked windows. Ordinary window apps also require audible
+    #    sound; YouTube instead requires the video to actually be playing
+    #    (MPRIS), falling back to window+sound only when that is unknown.
+    if have xdotool; then
         for entry in "${tracked_apps[@]}"; do
             IFS='|' read -r key kind name <<< "$entry"
             case $kind in
-                name)  xdotool search --onlyvisible --limit 1 --name  "$key" getwindowpid >/dev/null 2>&1 &&
-                        { detected_key=$key; display_app=$name; return 0; } ;;
-                class) xdotool search --onlyvisible --limit 1 --class "$key" getwindowpid >/dev/null 2>&1 &&
-                        { detected_key=$key; display_app=$name; return 0; } ;;
+                youtube)
+                    xdotool search --onlyvisible --limit 1 --name "$key" getwindowpid >/dev/null 2>&1 || continue
+                    is_youtube_playing; yt_rc=$?
+                    if (( yt_rc == 0 )); then
+                        detected_key=$key; display_app=$name; return 0
+                    fi
+                    (( yt_rc == 1 )) && continue   # definitely paused/stopped
+                    # Unknown: fall through to the old window+sound check.
+                    if (( sound_running < 0 )); then
+                        if is_there_sound; then sound_running=1; else sound_running=0; fi
+                    fi
+                    if (( sound_running )); then
+                        detected_key=$key; display_app=$name; return 0
+                    fi
+                    ;;
+                name|class)
+                    if (( sound_running < 0 )); then
+                        if is_there_sound; then sound_running=1; else sound_running=0; fi
+                    fi
+                    (( sound_running )) || continue
+                    xdotool search --onlyvisible --limit 1 --"$kind" "$key" getwindowpid >/dev/null 2>&1 &&
+                        { detected_key=$key; display_app=$name; return 0; }
+                    ;;
             esac
         done
     fi
@@ -511,7 +591,7 @@ cmd_status() {  # the XFCE/genmon one-liner: "<emoji> Time : HH:MM:SS [(negative
         fi
     fi
     (( negative_mode_on )) && neg_suffix=" (negative)"
-    printf '%s Time : %s%s\n' "$emoji" "$(format_duration)" "$neg_suffix"
+    printf ' %s Time : %s%s\n' "$emoji" "$(format_duration)" "$neg_suffix"
     return $rc
 }
 
@@ -693,6 +773,10 @@ Legacy ModifyCounts.sh aliases still work: -h = add-hours, -s = add-seconds,
 -10/-100 = penalty-hours 10/100, -m = subtract. (The old -t/-a banking
 commands are gone with the reserve they fed.) Legacy timer.sh aliases:
 -c = toggle-console, -n = run -n.
+
+YouTube counts only while a video is actually playing (via MPRIS:
+playerctl/gdbus) — a paused YouTube tab with music playing elsewhere does
+not charge you. Without MPRIS it falls back to window+sound.
 
 State (override with TIMER_STATE_DIR) — everything, permanently, in one dir:
   ~/.local/share/timer/balance        signed seconds, may be negative
