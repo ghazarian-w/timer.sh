@@ -107,12 +107,21 @@ the script), a playing mpv (via its `/tmp/mpvsocket` IPC), a playing
 mplayer process, or the external-console flag (`timer toggle-console`).
 
 YouTube is stricter than "window open + any sound": it counts only while a
-video is actually playing, as reported by the browser over MPRIS
-(`playerctl` or `gdbus`). A paused YouTube tab with music playing on the
-side no longer charges you, and a playing-but-muted video still counts. If
-MPRIS is unavailable (no tool, no session bus, or the browser publishes no
-player), it falls back to the old visible-window-plus-sound check. The
-browser window must still be visible, as before.
+video is actually playing. Pausing the video stops the counting
+immediately — you don't have to switch tabs — and a paused tab with music
+playing on the side charges nothing. Detection tries three tiers, because
+browsers differ (Firefox, notably, publishes no media URL over MPRIS):
+
+1. An MPRIS player (`playerctl`/`gdbus`) whose URL is YouTube, reporting
+   Playing.
+2. The browser's own MPRIS player status (the window title already matched
+   YouTube, so that session's Playing/Paused is the video's state).
+3. A RUNNING PulseAudio stream belonging to the browser window's process
+   tree (`pactl list sink-inputs`).
+
+Only if all three are unknown does it fall back to the old
+visible-window-plus-sound check. The browser window must still be visible,
+as before. (Tier 3 can't see a muted-but-playing video; tiers 1–2 can.)
 
 It doesn't matter which app a given second is blamed on — detection stops
 at the first match, so overlapping detectors (mplayer's window *and* its

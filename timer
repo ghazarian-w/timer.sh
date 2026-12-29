@@ -61,7 +61,7 @@ log_every_seconds=60       # spend-log cadence of the daemon
 # Apps that count as distracting, in "key|kind|display name" form.
 # kind: name = window title match, class = window class match (both also
 # require audible sound, so a paused/muted window does not charge you);
-# youtube = title match plus an actually-playing MPRIS player (see
+# youtube = title match plus an actually-playing check (see
 # is_youtube_playing), falling back to title+sound when that is unknown.
 tracked_apps=(
     "mgba|name|mGBA"
@@ -298,60 +298,157 @@ is_mpv_playing() {
     [[ $status == "false" ]]
 }
 
-# Is a YouTube video actually playing (not merely open/paused)? Browsers
-# publish media players over MPRIS (org.mpris.MediaPlayer2.*) with a real
-# PlaybackStatus and the media URL, so ask them directly: a paused YouTube
-# tab plus music playing elsewhere must not charge you, and a playing but
-# muted video still counts on its own merits.
-# Returns 0 = YouTube player Playing, 1 = a YouTube player exists but is
-# paused/stopped, 2 = unknown (no MPRIS tooling, no session bus, or no
-# YouTube player found — caller falls back to the old window+sound check).
+# Is $1 a descendant of $2 (walking /proc PPid links)?
+_pid_is_descendant_of() {
+    local cur=$1 depth=0 ppid=""
+    while [[ $cur =~ ^[0-9]+$ ]] && (( depth < 32 )); do
+        [[ $cur == "$2" ]] && return 0
+        ppid=$(awk '/^PPid:/{print $2; exit}' "/proc/$cur/status" 2>/dev/null || true)
+        [[ -n $ppid && $ppid != "0" ]] || return 1
+        cur=$ppid; depth=$((depth + 1))
+    done
+    return 1
+}
+
+# PulseAudio tier: is an audio stream belonging to this browser window
+# actually RUNNING? A playing video holds a RUNNING sink-input (usually
+# from a content subprocess, hence the descendant check); a paused one
+# leaves none running, whatever else on the system is making sound.
+# Returns 0 = browser stream RUNNING, 1 = known browser, none running,
+# 2 = unknown (no pactl, or the window's process isn't a known browser).
+_browser_pulse_stream_state() {
+    local win_pid=${1:-}
+    [[ $win_pid =~ ^[0-9]+$ ]] || return 2
+    have pactl || return 2
+    local list="" rc=0
+    list=$(pactl list sink-inputs 2>/dev/null); rc=$?
+    (( rc == 0 )) || return 2
+
+    local comm="" browser_apps=()
+    [[ -r /proc/$win_pid/comm ]] && comm=$(<"/proc/$win_pid/comm")
+    case $comm in
+        firefox*)          browser_apps=("Firefox") ;;
+        chromium*)         browser_apps=("Chromium") ;;
+        chrome*)           browser_apps=("Google Chrome" "Chromium") ;;
+        brave*)            browser_apps=("Brave") ;;
+        vivaldi*)          browser_apps=("Vivaldi") ;;
+        opera*)            browser_apps=("Opera") ;;
+        msedge*|edge*)     browser_apps=("Microsoft Edge") ;;
+    esac
+
+    local line="" cur_state="" cur_app="" cur_pid="" have_block=0 found_stream=0 match=0 app_i=""
+    local input="$list"$'\n__EOF__'
+    while IFS= read -r line || [[ -n $line ]]; do
+        if [[ $line =~ ^Sink\ Input ]] || [[ $line == "__EOF__" ]]; then
+            if (( have_block )); then
+                match=0
+                if [[ -n $cur_pid ]] && { [[ $cur_pid == "$win_pid" ]] || _pid_is_descendant_of "$cur_pid" "$win_pid"; }; then
+                    match=1
+                elif (( ${#browser_apps[@]} > 0 )); then
+                    for app_i in "${browser_apps[@]}"; do
+                        [[ $cur_app == "$app_i" ]] && match=1
+                    done
+                fi
+                if (( match )); then
+                    found_stream=1
+                    [[ $cur_state == "RUNNING" ]] && return 0
+                fi
+            fi
+            have_block=1; cur_state=""; cur_app=""; cur_pid=""
+            continue
+        fi
+        [[ $line =~ ^[[:space:]]*State:[[:space:]]*([^[:space:]]+) ]] && cur_state=${BASH_REMATCH[1]}
+        [[ $line =~ ^[[:space:]]*application\.name[[:space:]]*=[[:space:]]*\"([^\"]*)\" ]] && cur_app=${BASH_REMATCH[1]}
+        [[ $line =~ ^[[:space:]]*application\.process\.id[[:space:]]*=[[:space:]]*\"([0-9]+)\" ]] && cur_pid=${BASH_REMATCH[1]}
+    done <<< "$input"
+
+    (( found_stream )) && return 1
+    # Known browser + pactl answered + no stream of its running: not playing.
+    (( ${#browser_apps[@]} > 0 )) && return 1
+    return 2
+}
+
+# Is a YouTube video actually playing (not merely open/paused)? Three tiers,
+# because identification varies by browser:
+#   1. An MPRIS player whose URL is youtube.com/youtu.be (Chromium does
+#      this; Firefox publishes no xesam:url, hence tiers 2-3).
+#   2. The browser's own MPRIS player status — the caller has already
+#      matched this browser window's title to YouTube, so that player's
+#      Playing/Paused state is the video's state.
+#   3. A RUNNING PulseAudio stream belonging to the browser window.
+# Returns 0 = playing, 1 = definitely not playing, 2 = unknown (caller
+# falls back to the old window+sound check).
 is_youtube_playing() {
-    local players="" names="" p="" name="" url="" meta="" out="" status="" found=0
+    local win_pid=${1:-}
+    local players="" names="" raw="" p="" name="" url="" meta="" out="" status="" rc=0
+    local found_yt=0 browser_found=0 browser_playing=0 is_yt=0 is_browser=0
 
     if have playerctl; then
-        players=$(playerctl -l 2>/dev/null || true)
-        [[ -n $players ]] || return 2
-        while IFS= read -r p; do
-            [[ -n $p ]] || continue
-            url=$(playerctl -p "$p" metadata xesam:url 2>/dev/null || true)
-            case $url in
-                *youtube.com/*|*youtu.be/*)
-                    found=1
-                    status=$(playerctl -p "$p" status 2>/dev/null || true)
+        players=$(playerctl -l 2>/dev/null); rc=$?
+        if (( rc == 0 )); then
+            while IFS= read -r p; do
+                [[ -n $p ]] || continue
+                is_yt=0; is_browser=0
+                url=$(playerctl -p "$p" metadata xesam:url 2>/dev/null || true)
+                case $url in *youtube.com/*|*youtu.be/*) is_yt=1 ;; esac
+                case $p in *[Ff]irefox*|*[Cc]hromium*|*[Cc]hrome*|*[Bb]rave*|*[Vv]ivaldi*|*[Oo]pera*|*[Ee]dge*) is_browser=1 ;; esac
+                (( is_yt || is_browser )) || continue
+                status=$(playerctl -p "$p" status 2>/dev/null || true)
+                if (( is_yt )); then
                     [[ $status == "Playing" ]] && return 0
-                    ;;
-            esac
-        done <<< "$players"
-        (( found )) && return 1 || return 2
+                    found_yt=1
+                else
+                    browser_found=1
+                    [[ $status == "Playing" ]] && browser_playing=1
+                fi
+            done <<< "$players"
+            (( found_yt )) && return 1
+            if (( browser_found )); then
+                (( browser_playing )) && return 0 || return 1
+            fi
+            # Query worked but no browser/YouTube player: try next tier.
+        fi
     fi
 
     if have gdbus; then
-        names=$(gdbus call --session --dest org.freedesktop.DBus \
-                --object-path /org/freedesktop/DBus \
-                --method org.freedesktop.DBus.ListNames 2>/dev/null \
-              | grep -oE 'org\.mpris\.MediaPlayer2\.[A-Za-z0-9_.]+' | sort -u || true)
-        [[ -n $names ]] || return 2
-        for name in $names; do
-            meta=$(gdbus call --session --dest "$name" \
-                   --object-path /org/mpris/MediaPlayer2 \
-                   --method org.freedesktop.DBus.Properties.Get \
-                   org.mpris.MediaPlayer2.Player Metadata 2>/dev/null || true)
-            case $meta in
-                *youtube.com/*|*youtu.be/*)
-                    found=1
+        raw=$(gdbus call --session --dest org.freedesktop.DBus \
+              --object-path /org/freedesktop/DBus \
+              --method org.freedesktop.DBus.ListNames 2>/dev/null); rc=$?
+        if (( rc == 0 )); then
+            names=$(printf '%s' "$raw" | grep -oE 'org\.mpris\.MediaPlayer2\.[A-Za-z0-9_.]+' | sort -u || true)
+            if [[ -n $names ]]; then
+                for name in $names; do
+                    is_yt=0; is_browser=0
+                    meta=$(gdbus call --session --dest "$name" \
+                           --object-path /org/mpris/MediaPlayer2 \
+                           --method org.freedesktop.DBus.Properties.Get \
+                           org.mpris.MediaPlayer2.Player Metadata 2>/dev/null || true)
+                    case $meta in *youtube.com/*|*youtu.be/*) is_yt=1 ;; esac
+                    case $name in *firefox*|*chromium*|*chrome*|*brave*|*vivaldi*|*opera*|*edge*) is_browser=1 ;; esac
+                    (( is_yt || is_browser )) || continue
                     out=$(gdbus call --session --dest "$name" \
                           --object-path /org/mpris/MediaPlayer2 \
                           --method org.freedesktop.DBus.Properties.Get \
                           org.mpris.MediaPlayer2.Player PlaybackStatus 2>/dev/null || true)
                     status=$(printf '%s' "$out" | grep -oE '"(Playing|Paused|Stopped)"' | head -n 1 | tr -d '"' || true)
-                    [[ $status == "Playing" ]] && return 0
-                    ;;
-            esac
-        done
-        (( found )) && return 1 || return 2
+                    if (( is_yt )); then
+                        [[ $status == "Playing" ]] && return 0
+                        found_yt=1
+                    else
+                        browser_found=1
+                        [[ $status == "Playing" ]] && browser_playing=1
+                    fi
+                done
+                (( found_yt )) && return 1
+                if (( browser_found )); then
+                    (( browser_playing )) && return 0 || return 1
+                fi
+            fi
+        fi
     fi
 
+    _browser_pulse_stream_state "$win_pid"; rc=$?
+    (( rc == 2 )) || return $rc
     return 2
 }
 
@@ -366,7 +463,7 @@ is_mplayer_playing() {
 
 detect_app() {
     detected_key=""; display_app=""
-    local entry key kind name sound_running=-1 yt_rc=0
+    local entry key kind name sound_running=-1 yt_rc=0 yt_win_pid=""
 
     # 1. Explicit external-console toggle (`timer toggle-console`).
     if [[ -f $console_flag_file ]]; then
@@ -386,8 +483,9 @@ detect_app() {
             IFS='|' read -r key kind name <<< "$entry"
             case $kind in
                 youtube)
-                    xdotool search --onlyvisible --limit 1 --name "$key" getwindowpid >/dev/null 2>&1 || continue
-                    is_youtube_playing; yt_rc=$?
+                    yt_win_pid=$(xdotool search --onlyvisible --limit 1 --name "$key" getwindowpid 2>/dev/null | head -n 1)
+                    [[ $yt_win_pid =~ ^[0-9]+$ ]] || continue
+                    is_youtube_playing "$yt_win_pid"; yt_rc=$?
                     if (( yt_rc == 0 )); then
                         detected_key=$key; display_app=$name; return 0
                     fi
@@ -774,9 +872,11 @@ Legacy ModifyCounts.sh aliases still work: -h = add-hours, -s = add-seconds,
 commands are gone with the reserve they fed.) Legacy timer.sh aliases:
 -c = toggle-console, -n = run -n.
 
-YouTube counts only while a video is actually playing (via MPRIS:
-playerctl/gdbus) — a paused YouTube tab with music playing elsewhere does
-not charge you. Without MPRIS it falls back to window+sound.
+YouTube counts only while a video is actually playing — a paused YouTube
+tab with music playing elsewhere does not charge you. Detection tries, in
+order: a YouTube-URL MPRIS player, the browser's own MPRIS player status,
+then a RUNNING PulseAudio stream belonging to the browser window. Only if
+all are unknown does it fall back to window+sound.
 
 State (override with TIMER_STATE_DIR) — everything, permanently, in one dir:
   ~/.local/share/timer/balance        signed seconds, may be negative
