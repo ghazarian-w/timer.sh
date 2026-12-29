@@ -63,10 +63,13 @@ log_every_seconds=60       # spend-log cadence of the daemon
 # require audible sound, so a paused/muted window does not charge you);
 # youtube = title match plus an actually-playing check (see
 # is_youtube_playing), falling back to title+sound when that is unknown.
+# mpv (class) likewise: a definitive paused from its IPC socket/MPRIS
+# suppresses the window fallback (see is_mpv_playing).
 tracked_apps=(
     "mgba|name|mGBA"
     " - Youtube|youtube|YouTube"
     "mplayer|class|MPlayer"
+    "mpv|class|MPV"
     "MangaYouKnow|name|MangaYouKnow"
     "steam|class|Steam"
     "prismlauncher|class|Prism Launcher"
@@ -253,13 +256,89 @@ is_there_sound() {
     pactl list sinks 2>/dev/null | grep -qE 'State: RUNNING'
 }
 
+# Ask one mpv IPC socket for its pause property. The query must be
+# newline-terminated (mpv reads line-delimited JSON) and the reply parse
+# must take the last object that actually carries "data" (mpv may send
+# event objects first). Sets $PAUSE_VALUE to true/false on success.
+_mpv_query_pause() {
+    local sock=$1 out=""
+    if have timeout; then
+        out=$(printf '%s\n' '{ "command": ["get_property", "pause"] }' \
+            | timeout 2 socat - "$sock" 2>/dev/null \
+            | jq -r 'select(has("data")) | .data' 2>/dev/null | tail -n 1)
+    else
+        out=$(printf '%s\n' '{ "command": ["get_property", "pause"] }' \
+            | socat - "$sock" 2>/dev/null \
+            | jq -r 'select(has("data")) | .data' 2>/dev/null | tail -n 1)
+    fi
+    case $out in
+        true|false) PAUSE_VALUE=$out; return 0 ;;
+    esac
+    return 1
+}
+
+# mpv state, tri-state: 0 = playing, 1 = definitely paused, 2 = unknown.
+#   1. IPC socket: the configured path, then any mpvsocket* under ${TMPDIR:-/tmp}
+#      and $XDG_RUNTIME_DIR (per-instance sockets).
+#   2. MPRIS, for installs running the mpv-mpris script (playerctl/gdbus).
+# A definitive paused from either tier suppresses the window fallback in
+# detect_app, so a paused mpv with music playing elsewhere can't charge.
 is_mpv_playing() {
-    [[ -S $mpv_socket ]] || return 1
-    have socat && have jq || return 1
-    local status
-    status=$(printf '%s' '{ "command": ["get_property", "pause"] }' \
-        | socat - "$mpv_socket" 2>/dev/null | jq -r '.data' 2>/dev/null)
-    [[ $status == "false" ]]
+    local sock="" s="" players="" names="" raw="" p="" name="" out="" status="" rc=0
+    local found=0 playing=0
+
+    if have socat && have jq; then
+        local candidates=("$mpv_socket")
+        for s in "${TMPDIR:-/tmp}"/mpvsocket* "${XDG_RUNTIME_DIR:-/nonexistent-timer-dir}"/mpvsocket*; do
+            [[ -S $s ]] && candidates+=("$s")
+        done
+        for sock in "${candidates[@]}"; do
+            [[ -S $sock ]] || continue
+            if _mpv_query_pause "$sock"; then
+                [[ $PAUSE_VALUE == "false" ]] && return 0 || return 1
+            fi
+        done
+    fi
+
+    if have playerctl; then
+        players=$(playerctl -l 2>/dev/null); rc=$?
+        if (( rc == 0 )); then
+            while IFS= read -r p; do
+                [[ -n $p ]] || continue
+                case $p in *[Mm]pv*) ;; *) continue ;; esac
+                found=1
+                status=$(playerctl -p "$p" status 2>/dev/null || true)
+                [[ $status == "Playing" ]] && playing=1
+            done <<< "$players"
+            if (( found )); then
+                (( playing )) && return 0 || return 1
+            fi
+        fi
+    fi
+
+    if have gdbus; then
+        raw=$(gdbus call --session --dest org.freedesktop.DBus \
+              --object-path /org/freedesktop/DBus \
+              --method org.freedesktop.DBus.ListNames 2>/dev/null); rc=$?
+        if (( rc == 0 )); then
+            names=$(printf '%s' "$raw" | grep -oE 'org\.mpris\.MediaPlayer2\.[A-Za-z0-9_.]+' | sort -u || true)
+            for name in $names; do
+                case $name in *mpv*) ;; *) continue ;; esac
+                found=1
+                out=$(gdbus call --session --dest "$name" \
+                      --object-path /org/mpris/MediaPlayer2 \
+                      --method org.freedesktop.DBus.Properties.Get \
+                      org.mpris.MediaPlayer2.Player PlaybackStatus 2>/dev/null || true)
+                status=$(printf '%s' "$out" | grep -oE '"(Playing|Paused|Stopped)"' | head -n 1 | tr -d '"' || true)
+                [[ $status == "Playing" ]] && playing=1
+            done
+            if (( found )); then
+                (( playing )) && return 0 || return 1
+            fi
+        fi
+    fi
+
+    return 2
 }
 
 # Is $1 a descendant of $2 (walking /proc PPid links)?
@@ -274,13 +353,14 @@ _pid_is_descendant_of() {
     return 1
 }
 
-# PulseAudio tier: is an audio stream belonging to this browser window
-# actually RUNNING? A playing video holds a RUNNING sink-input (usually
-# from a content subprocess, hence the descendant check); a paused one
-# leaves none running, whatever else on the system is making sound.
-# Returns 0 = browser stream RUNNING, 1 = known browser, none running,
-# 2 = unknown (no pactl, or the window's process isn't a known browser).
-_browser_pulse_stream_state() {
+# PulseAudio tier: is an audio stream belonging to this media window
+# actually RUNNING? A playing video holds a RUNNING sink-input (for
+# browsers usually from a content subprocess, hence the descendant
+# check); a paused one leaves none running, whatever else on the system
+# is making sound.
+# Returns 0 = stream RUNNING, 1 = known media app, none running,
+# 2 = unknown (no pactl, or the window's process isn't a known app).
+_media_pulse_stream_state() {
     local win_pid=${1:-}
     [[ $win_pid =~ ^[0-9]+$ ]] || return 2
     have pactl || return 2
@@ -288,16 +368,17 @@ _browser_pulse_stream_state() {
     list=$(pactl list sink-inputs 2>/dev/null); rc=$?
     (( rc == 0 )) || return 2
 
-    local comm="" browser_apps=()
+    local comm="" media_apps=()
     [[ -r /proc/$win_pid/comm ]] && comm=$(<"/proc/$win_pid/comm")
     case $comm in
-        firefox*)          browser_apps=("Firefox") ;;
-        chromium*)         browser_apps=("Chromium") ;;
-        chrome*)           browser_apps=("Google Chrome" "Chromium") ;;
-        brave*)            browser_apps=("Brave") ;;
-        vivaldi*)          browser_apps=("Vivaldi") ;;
-        opera*)            browser_apps=("Opera") ;;
-        msedge*|edge*)     browser_apps=("Microsoft Edge") ;;
+        firefox*)          media_apps=("Firefox") ;;
+        chromium*)         media_apps=("Chromium") ;;
+        chrome*)           media_apps=("Google Chrome" "Chromium") ;;
+        brave*)            media_apps=("Brave") ;;
+        vivaldi*)          media_apps=("Vivaldi") ;;
+        opera*)            media_apps=("Opera") ;;
+        msedge*|edge*)     media_apps=("Microsoft Edge") ;;
+        mpv*)              media_apps=("mpv") ;;
     esac
 
     local line="" cur_state="" cur_app="" cur_pid="" have_block=0 found_stream=0 match=0 app_i=""
@@ -308,8 +389,8 @@ _browser_pulse_stream_state() {
                 match=0
                 if [[ -n $cur_pid ]] && { [[ $cur_pid == "$win_pid" ]] || _pid_is_descendant_of "$cur_pid" "$win_pid"; }; then
                     match=1
-                elif (( ${#browser_apps[@]} > 0 )); then
-                    for app_i in "${browser_apps[@]}"; do
+                elif (( ${#media_apps[@]} > 0 )); then
+                    for app_i in "${media_apps[@]}"; do
                         [[ $cur_app == "$app_i" ]] && match=1
                     done
                 fi
@@ -327,8 +408,8 @@ _browser_pulse_stream_state() {
     done <<< "$input"
 
     (( found_stream )) && return 1
-    # Known browser + pactl answered + no stream of its running: not playing.
-    (( ${#browser_apps[@]} > 0 )) && return 1
+    # Known media app + pactl answered + no stream of its running: not playing.
+    (( ${#media_apps[@]} > 0 )) && return 1
     return 2
 }
 
@@ -411,7 +492,7 @@ is_youtube_playing() {
         fi
     fi
 
-    _browser_pulse_stream_state "$win_pid"; rc=$?
+    _media_pulse_stream_state "$win_pid"; rc=$?
     (( rc == 2 )) || return $rc
     return 2
 }
@@ -427,15 +508,16 @@ is_mplayer_playing() {
 
 detect_app() {
     detected_key=""; display_app=""
-    local entry key kind name sound_running=-1 yt_rc=0 yt_win_pid=""
+    local entry key kind name sound_running=-1 yt_rc=0 win_pid="" mpv_state=2 pulse_rc=0
 
     # 1. Explicit external-console toggle (`timer toggle-console`).
     if [[ -f $console_flag_file ]]; then
         detected_key="external_console"; display_app="Console"; return 0
     fi
 
-    # 2. mpv over its IPC socket (precise playing/paused state).
-    if is_mpv_playing; then
+    # 2. mpv via IPC socket / MPRIS (precise playing/paused state).
+    is_mpv_playing; mpv_state=$?
+    if (( mpv_state == 0 )); then
         detected_key="mpv"; display_app="MPV"; return 0
     fi
 
@@ -447,9 +529,9 @@ detect_app() {
             IFS='|' read -r key kind name <<< "$entry"
             case $kind in
                 youtube)
-                    yt_win_pid=$(xdotool search --onlyvisible --limit 1 --name "$key" getwindowpid 2>/dev/null | head -n 1)
-                    [[ $yt_win_pid =~ ^[0-9]+$ ]] || continue
-                    is_youtube_playing "$yt_win_pid"; yt_rc=$?
+                    win_pid=$(xdotool search --onlyvisible --limit 1 --name "$key" getwindowpid 2>/dev/null | head -n 1)
+                    [[ $win_pid =~ ^[0-9]+$ ]] || continue
+                    is_youtube_playing "$win_pid"; yt_rc=$?
                     if (( yt_rc == 0 )); then
                         detected_key=$key; display_app=$name; return 0
                     fi
@@ -463,6 +545,30 @@ detect_app() {
                     fi
                     ;;
                 name|class)
+                    if [[ $key == "mpv" ]]; then
+                        # mpv runs through the same tiers as YouTube: a
+                        # definitive paused (mpv_state=1, from socket/MPRIS)
+                        # suppresses the window fallback entirely; otherwise
+                        # its own PulseAudio stream decides, and only an
+                        # unknown there falls back to visible-window+sound.
+                        (( mpv_state == 1 )) && continue
+                        win_pid=$(xdotool search --onlyvisible --limit 1 --class "$key" getwindowpid 2>/dev/null | head -n 1)
+                        [[ $win_pid =~ ^[0-9]+$ ]] || continue
+                        if (( mpv_state == 2 )); then
+                            _media_pulse_stream_state "$win_pid"; pulse_rc=$?
+                            if (( pulse_rc == 0 )); then
+                                detected_key=$key; display_app=$name; return 0
+                            fi
+                            (( pulse_rc == 1 )) && continue
+                        fi
+                        if (( sound_running < 0 )); then
+                            if is_there_sound; then sound_running=1; else sound_running=0; fi
+                        fi
+                        if (( sound_running )); then
+                            detected_key=$key; display_app=$name; return 0
+                        fi
+                        continue
+                    fi
                     if (( sound_running < 0 )); then
                         if is_there_sound; then sound_running=1; else sound_running=0; fi
                     fi
@@ -865,8 +971,11 @@ HOW COUNTING WORKS
   Once per tick (1 second by default) the daemon looks for the first
   distracting app that is active, and charges that one second once:
     * the external-console toggle (timer toggle-console);
-    * mpv playing, via its IPC socket (TIMER_MPV_SOCKET, default
-      /tmp/mpvsocket — mpv must be started with that --input-ipc-server);
+    * mpv playing: via its IPC socket when it has one (the configured
+      TIMER_MPV_SOCKET, default /tmp/mpvsocket, or any mpvsocket* socket —
+      mpv must be started with --input-ipc-server for this), else via
+      MPRIS, else via its own PulseAudio stream; a definitive "paused"
+      from socket/MPRIS suppresses the window fallback below;
     * a visible, audible tracked window (mGBA, YouTube, mplayer,
       MangaYouKnow, Steam, Prism Launcher, Mangayomi; the list is the
       tracked_apps= setting in this script);

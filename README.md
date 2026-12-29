@@ -80,9 +80,9 @@ anything else.
 
 One tick (1 second by default) is charged **once**, if anything distracting
 is active: a visible, audible tracked window (mGBA, YouTube, mplayer,
-MangaYouKnow, Steam, Prism Launcher, Mangayomi — edit `tracked_apps=` in
-the script), a playing mpv (via its `/tmp/mpvsocket` IPC), a playing
-mplayer process, or the external-console flag (`timer toggle-console`).
+mpv, MangaYouKnow, Steam, Prism Launcher, Mangayomi — edit `tracked_apps=`
+in the script), a playing mplayer process, or the external-console flag
+(`timer toggle-console`).
 
 It doesn't matter which app a given second is blamed on — detection stops
 at the first match, so overlapping detectors (mplayer's window *and* its
@@ -105,6 +105,13 @@ browsers differ (Firefox, notably, publishes no media URL over MPRIS):
 Only if all three are unknown does it fall back to the
 visible-window-plus-sound check. The browser window must still be visible.
 (Tier 3 can't see a muted-but-playing video; tiers 1–2 can.)
+
+mpv follows the same pattern: its IPC socket (the configured
+`TIMER_MPV_SOCKET`, default `/tmp/mpvsocket`, or any `mpvsocket*` socket)
+reports `pause` directly, and an mpv-mpris player does the same over MPRIS.
+A definitive *paused* there suppresses the window fallback, so pausing mpv
+while music plays elsewhere charges nothing. With no socket and no MPRIS,
+mpv's own PulseAudio stream decides, then visible-window-plus-sound.
 
 At zero (normal mode): the app is closed, you're asked how many hours to
 recharge, and the daemon exits if you cancel. In negative mode: nothing,
