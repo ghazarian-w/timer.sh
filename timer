@@ -149,39 +149,6 @@ log_action() {
         "$(format_duration)" "$*" >> "$log_file"
 }
 
-# One-time migration into the single balance file, from either the old
-# SharedFunctions layout (~/Ressources/count + ~/bin/reservecount) or the
-# short-lived split layout (count/reservecount/tempcount in the state dir).
-# Whatever the old files held is summed, never dropped; split-layout files
-# are archived as *.bak next to the balance. Runs only if no balance exists.
-migrate_balance() {
-    [[ -f $balance_file ]] && return 0
-    local count_f="" reserve_f="" temp_f="" from_state=0 total=0
-    if [[ -f $state_dir/count || -f $state_dir/reservecount || -f $state_dir/tempcount ]]; then
-        count_f=$state_dir/count; reserve_f=$state_dir/reservecount; temp_f=$state_dir/tempcount
-        from_state=1
-    elif [[ -f $HOME/Ressources/count || -f $HOME/bin/reservecount ]]; then
-        count_f=$HOME/Ressources/count; reserve_f=$HOME/bin/reservecount
-        [[ -f $HOME/Ressources/tempcount ]] && temp_f=$HOME/Ressources/tempcount
-    else
-        write_state_file "$balance_file" 0
-        return 0
-    fi
-    local c=0 r=0 t=0 f
-    [[ -f $count_f  ]] && { read_signed_file "$count_f";  c=$READ_VALUE; }
-    [[ -f $reserve_f ]] && { read_signed_file "$reserve_f"; r=$READ_VALUE; }
-    [[ -n $temp_f && -f $temp_f ]] && { read_signed_file "$temp_f"; t=$READ_VALUE; }
-    total=$((c + r + t))
-    write_state_file "$balance_file" "$total"
-    if (( from_state )); then
-        for f in "$state_dir/count" "$state_dir/reservecount" "$state_dir/tempcount"; do
-            [[ -f $f ]] && mv -f -- "$f" "$f.bak"
-        done
-    fi
-    printf '[%s] Balance: %s migrated count(%s)+reserve(%s)+temp(%s) into balance (%ss)\n' \
-        "$(date '+%F %T')" "$(format_duration "$total")" "$c" "$r" "$t" "$total" >> "$log_file"
-}
-
 ensure_state() {
     [[ -n $state_dir ]] || {
         echo "ERROR: cannot determine a state directory (set HOME, XDG_DATA_HOME or TIMER_STATE_DIR)" >&2
@@ -190,11 +157,8 @@ ensure_state() {
     mkdir -p -- "$state_dir" 2>/dev/null || {
         echo "ERROR: cannot create state dir $state_dir" >&2; return 1
     }
-    # Migrate the old log location once, then make sure the log exists
-    # (migrate_balance appends its note to it).
-    [[ -f $log_file ]] || [[ ! -f $HOME/Ressources/timers.log ]] || cp -- "$HOME/Ressources/timers.log" "$log_file" 2>/dev/null
+    [[ -f $balance_file ]] || write_state_file "$balance_file" 0
     [[ -f $log_file ]] || : > "$log_file"
-    migrate_balance
 }
 
 # --- dialogs (zenity when available, never fatal when it is not) ----------
@@ -209,9 +173,9 @@ prompt_entry() {  # $1 = title, $2 = text; prints the answer, non-zero on cancel
     zenity --entry --title="$1" --text="$2" 2>/dev/null
 }
 
-warn_ultimatum() {  # $1 = hours about to be removed (the -10/-100 warnings)
+warn_penalty() {  # $1 = hours about to be removed from the balance
     have_zenity || return 0
-    zenity --warning --width=500 --title="Ultimatum : Limite de temps atteinte" \
+    zenity --warning --width=500 --title="Timer" \
         --text="$1 heures de watch time seront retirées au compteur." 2>/dev/null || true
 }
 
@@ -377,7 +341,7 @@ _browser_pulse_stream_state() {
 #      Playing/Paused state is the video's state.
 #   3. A RUNNING PulseAudio stream belonging to the browser window.
 # Returns 0 = playing, 1 = definitely not playing, 2 = unknown (caller
-# falls back to the old window+sound check).
+# falls back to the window+sound check).
 is_youtube_playing() {
     local win_pid=${1:-}
     local players="" names="" raw="" p="" name="" url="" meta="" out="" status="" rc=0
@@ -490,7 +454,7 @@ detect_app() {
                         detected_key=$key; display_app=$name; return 0
                     fi
                     (( yt_rc == 1 )) && continue   # definitely paused/stopped
-                    # Unknown: fall through to the old window+sound check.
+                    # Unknown: fall through to the window+sound check.
                     if (( sound_running < 0 )); then
                         if is_there_sound; then sound_running=1; else sound_running=0; fi
                     fi
@@ -604,7 +568,7 @@ prompt_recharge_hours() {
     return 0
 }
 
-run_daemon() {  # $1 = 1 for --no-close (-n): warn once, never close apps
+run_daemon() {  # $1 = 1 for --no-close: warn once, never close apps
     local no_close=${1:-0}
     ensure_state || exit 1
     is_uint "$tick_seconds" && (( tick_seconds >= 1 )) || tick_seconds=1
@@ -638,7 +602,7 @@ run_daemon() {  # $1 = 1 for --no-close (-n): warn once, never close apps
         # Time up (normal mode only — negative mode never reaches here).
         if (( no_close )); then
             if (( ! timeup_notified )); then
-                log_action "No time left for $display_app. Enforcing stop suppressed (-n)."
+                log_action "No time left for $display_app. Enforcing stop suppressed (--no-close)."
                 if have_zenity; then
                     zenity --warning --timeout=10 --title="Time Limit Reached" \
                         --text="You've exceeded your allowed time for $display_app." 2>/dev/null || true
@@ -693,7 +657,7 @@ cmd_status() {  # the XFCE/genmon one-liner: "<emoji> Time : HH:MM:SS [(negative
     return $rc
 }
 
-cmd_toggle_console() {  # was `timer.sh -c`
+cmd_toggle_console() {
     ensure_state || return 1
     if [[ -f $console_flag_file ]]; then
         rm -f -- "$console_flag_file"
@@ -800,12 +764,12 @@ _subtract_seconds() {
     log_action "$verb ${amount}s"
 }
 
-_penalty_hours_impl() {  # -10 / -100 / penalty-hours N: the ultimatum
+_penalty_hours_impl() {  # penalty-hours N: subtract N hours, in full
     [[ $# -ge 1 ]] || { echo "ERROR: penalty-hours needs a number of hours" >&2; return 2; }
     is_signed_int "$1" || { echo "ERROR: expected an integer, got: $1" >&2; return 2; }
     local hours requested
     hours=$(to_signed_int "$1"); requested=$((hours * 3600))
-    warn_ultimatum "$hours"
+    warn_penalty "$hours"
     _subtract_seconds "$requested" "Lost"
 }
 
@@ -842,47 +806,107 @@ _subtract_impl() {  # -m: repeatedly prompt "hours / minutes" and subtract the l
 usage() {
     cat <<'EOF'
 timer — charge your entertainment allowance while anything distracting runs.
-One second lived is charged once, no matter how many apps are open.
-The balance counts down (and can count below zero, see negative mode).
 
-Usage:
-  timer [run] [-n|--no-close]   Run the daemon (foreground). -n: never close
-                                apps at time-up, just warn once and idle at 0.
-  timer status                  One line for a panel: "<emoji> Time : HH:MM:SS".
-                                XFCE genmon command:  timer status
-  timer negative [on|off]       Toggle/use negative mode: let the balance go
-                                below zero (guest time, debt tracked honestly,
-                                no enforcement at zero). No argument = toggle.
-  timer toggle-console          Start/stop counting an external console (-c).
-  timer stop | restart          Stop / restart the daemon.
-  timer add-hours [N]           Add N hours to the balance (prompts if omitted).
-                                Adding to a negative balance pays off debt first.
-  timer add-seconds [N]         Add N seconds to the balance (prompts if omitted).
-  timer penalty-hours N         Subtract N hours from the balance (ultimatum).
-                                Unclamped: an oversized penalty drives the
-                                balance negative and creates debt.
-  timer subtract [H M ...]      Subtract H:M entries from the balance, also
-                                unclamped (prompts repeatedly if no pairs).
-                                Operands may be negative (add-hours -1 also
-                                works: signed arithmetic throughout).
-  timer help                    This text.
+One signed balance of seconds, displayed as HH:MM:SS, counts down while a
+distracting app is active. Each second is charged at most once, no matter
+how many apps are open at the same time. At zero the daemon enforces the
+limit — unless negative mode is on, in which case the balance keeps sinking
+into debt (see below).
 
-Legacy ModifyCounts.sh aliases still work: -h = add-hours, -s = add-seconds,
--10/-100 = penalty-hours 10/100, -m = subtract. (The old -t/-a banking
-commands are gone with the reserve they fed.) Legacy timer.sh aliases:
--c = toggle-console, -n = run -n.
+COMMANDS
+  timer [run] [--no-close]    Run the daemon in the foreground.
+                              --no-close: at time-up, warn once and idle at
+                              zero instead of closing apps or prompting.
+                              (Running with no command is the same as "run".)
+  timer status                Print one panel line and exit:
+                                  <emoji> Time : HH:MM:SS
+                              Emoji: red circle = daemon off; yellow =
+                              daemon on, nothing counted recently; gamepad
+                              = external console; film = mplayer/mpv;
+                              play button = YouTube; green = anything else.
+                              A "(negative)" marker appears while negative
+                              mode is on. Exit status is 1 when the daemon
+                              is off or idle-stale, 0 when counting.
+                              Designed for XFCE genmon: set its command to
+                                timer status
+  timer negative [on|off]     Switch negative mode on/off (no argument
+                              toggles). While on, the balance may go below
+                              zero with no enforcement at zero: time spent
+                              entertaining a guest is recorded as debt
+                              instead of invented hours, and hours earned
+                              later pay it off first. Takes effect
+                              immediately; the flag persists in the state
+                              directory until switched off.
+  timer toggle-console        Start/stop counting an external console (a
+                              device with no window to detect) as a
+                              distracting app.
+  timer stop                  Stop the daemon.
+  timer restart               Restart the daemon (detached).
+  timer add-hours [N]         Add N hours to the balance. Without N, prompt
+                              (zenity). Signed: a negative N subtracts.
+                              Adding to a negative balance pays off debt.
+  timer add-seconds [N]       Same, in seconds.
+  timer penalty-hours N       Subtract N hours from the balance, in full.
+                              A penalty larger than the balance drives it
+                              negative and creates debt, to be worked off
+                              by later earned time. The one general penalty
+                              command — any amount.
+  timer subtract [H M ...]    Subtract the sum of HOURS MINUTES pairs, in
+                              full (may create debt, like penalty-hours).
+                              With no pairs, prompt repeatedly for hours
+                              then minutes until the entry is left empty or
+                              cancelled. Operands may be negative.
+  timer help                  Show this manual. (--help works too.)
 
-YouTube counts only while a video is actually playing — a paused YouTube
-tab with music playing elsewhere does not charge you. Detection tries, in
-order: a YouTube-URL MPRIS player, the browser's own MPRIS player status,
-then a RUNNING PulseAudio stream belonging to the browser window. Only if
-all are unknown does it fall back to window+sound.
+  Modify commands (add-*, penalty-hours, subtract) stop the daemon while
+  editing and restart it afterwards only if it was running.
 
-State (override with TIMER_STATE_DIR) — everything, permanently, in one dir:
-  ~/.local/share/timer/balance        signed seconds, may be negative
-  ~/.local/share/timer/timers.log, daemon.log, timer.pid, last_active, flags
-Nothing timer-owned lives in /tmp. TIMER_TICK_SECONDS (default 1) and
-TIMER_MPV_SOCKET (default /tmp/mpvsocket) may also be set; nothing required.
+HOW COUNTING WORKS
+  Once per tick (1 second by default) the daemon looks for the first
+  distracting app that is active, and charges that one second once:
+    * the external-console toggle (timer toggle-console);
+    * mpv playing, via its IPC socket (TIMER_MPV_SOCKET, default
+      /tmp/mpvsocket — mpv must be started with that --input-ipc-server);
+    * a visible, audible tracked window (mGBA, YouTube, mplayer,
+      MangaYouKnow, Steam, Prism Launcher, Mangayomi; the list is the
+      tracked_apps= setting in this script);
+    * a running, playing mplayer process.
+  YouTube is stricter: it counts only while a video is actually playing,
+  determined in order by (1) a YouTube-URL MPRIS player reporting Playing,
+  (2) the browser's own MPRIS player status, or (3) a RUNNING PulseAudio
+  stream belonging to the browser window. A paused YouTube tab with music
+  playing elsewhere charges nothing. Only if all three are unknown does
+  YouTube fall back to the window+sound check.
+  At zero in normal mode the tracked app is closed and you are prompted for
+  hours to recharge; cancelling stops the daemon with the balance at zero.
+  In negative mode nothing is enforced and the balance keeps decreasing.
+
+STATE
+  Everything lives permanently in one directory — nothing timer-owned is
+  ever created in /tmp (the mpv socket above is mpv's own):
+    ~/.local/share/timer/balance      signed seconds; may be negative
+    ~/.local/share/timer/timers.log   every change, logged
+    ~/.local/share/timer/daemon.log   detached daemon output
+    ~/.local/share/timer/timer.pid, .timer.lock
+    ~/.local/share/timer/last_active  what the panel status reports
+    ~/.local/share/timer/external_console_tracking.flag
+    ~/.local/share/timer/negative_mode.flag
+  Directory resolution: $TIMER_STATE_DIR, else $XDG_DATA_HOME/timer, else
+  $HOME/.local/share/timer. If none can be determined, timer refuses to
+  guess rather than storing your balance somewhere ephemeral.
+  Optional overrides: TIMER_TICK_SECONDS (default 1), TIMER_MPV_SOCKET
+  (default /tmp/mpvsocket). Nothing is required from the environment.
+
+EXAMPLES
+  timer add-hours 2                 # earn 2 hours: balance 02:00:00
+  timer status                      # panel line, once
+  watch -n1 'timer status'          # panel line, live in this terminal
+  timer restart                     # start counting (detached daemon)
+  timer toggle-console              # also count the external console
+  timer penalty-hours 1             # self-penalty: -1 hour (debt if overdrawn)
+  timer negative on                 # guest mode: let it go below zero
+  timer negative off                # enforcement at zero is back
+  timer stop                        # stop counting
 EOF
 }
 
@@ -890,7 +914,7 @@ run_parse() {
     local no_close=0
     while (( $# > 0 )); do
         case $1 in
-            -n|--no-close) no_close=1 ;;
+            --no-close) no_close=1 ;;
             *) echo "timer: unknown run option: $1" >&2; return 2 ;;
         esac
         shift
@@ -903,18 +927,15 @@ main() {
     local cmd=${1:-run}
     case $cmd in
         ""|run)                 shift || true;                                run_parse "$@" ;;
-        -n|--no-close)          run_daemon 1 ;;
         status)                 cmd_status ;;
-        -c|--console|toggle-console) cmd_toggle_console ;;
-        negative|negative-mode) shift || true; cmd_negative "${1:-}" ;;
+        toggle-console)         cmd_toggle_console ;;
+        negative)               shift || true; cmd_negative "${1:-}" ;;
         stop)                   cmd_stop ;;
         restart)                cmd_restart ;;
-        add-hours|-h)           shift || true; run_modify _add_hours_impl "$@" ;;
-        add-seconds|-s)         shift || true; run_modify _add_seconds_impl "$@" ;;
+        add-hours)              shift || true; run_modify _add_hours_impl "$@" ;;
+        add-seconds)            shift || true; run_modify _add_seconds_impl "$@" ;;
         penalty-hours)          shift || true; run_modify _penalty_hours_impl "$@" ;;
-        -10)                    run_modify _penalty_hours_impl 10 ;;
-        -100)                   run_modify _penalty_hours_impl 100 ;;
-        subtract|manual|-m)     shift || true; run_modify _subtract_impl "$@" ;;
+        subtract)               shift || true; run_modify _subtract_impl "$@" ;;
         help|--help)            usage ;;
         *) echo "timer: unknown command: $cmd (try 'timer help')" >&2; return 2 ;;
     esac
