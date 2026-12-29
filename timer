@@ -76,7 +76,15 @@ tracked_apps=(
 # ---------------------------------------------------------------------------
 
 is_uint()        { [[ ${1:-} =~ ^[0-9]+$ ]]; }
+is_signed_int()  { [[ ${1:-} =~ ^-?[0-9]+$ ]]; }
 to_int()         { printf '%s' "$((10#${1:-0}))"; }   # 10# avoids octal "08"
+to_signed_int() {  # like to_int, keeping a leading "-"
+    local v=${1:-0} sign=""
+    if [[ $v == -* ]]; then sign="-"; v=${v#-}; fi
+    local n=$((10#$v))
+    (( n == 0 )) && sign=""
+    printf '%s' "$sign$n"
+}
 have()           { command -v "$1" >/dev/null 2>&1; }
 have_zenity()    { have zenity && [[ -n ${DISPLAY:-} ]]; }
 
@@ -557,9 +565,10 @@ cmd_restart() {
 # --- modify the balance ------------------------------------------------------
 # Each _*_impl validates everything before writing anything, and runs via
 # run_modify, which stops the daemon first and restarts it afterwards if it
-# was running. Adding time to a negative balance pays off the debt first;
-# penalties/subtractions clamp at zero (you can't lose time you haven't
-# earned — debt only accumulates through negative mode).
+# was running. Arithmetic is signed and unclamped throughout: adding time
+# to a negative balance pays off the debt first, and penalties/subtractions
+# may likewise take the balance below zero — penalizing yourself creates
+# debt exactly like negative-mode spending does.
 
 run_modify() {
     local was_running=0 rc=0
@@ -573,66 +582,61 @@ run_modify() {
     return $rc
 }
 
-# Resolve "operand or zenity prompt" into $RESOLVED_UINT (non-zero/2 on error).
-resolve_uint_operand() {  # $1 = value-or-empty, $2 = prompt text
+# Resolve "operand or zenity prompt" into $RESOLVED_INT (non-zero/2 on error).
+# Signed: a negative operand subtracts, creating debt.
+resolve_int_operand() {  # $1 = value-or-empty, $2 = prompt text
     local v=${1:-}
     if [[ -z $v ]]; then
         v=$(prompt_entry "Timer" "$2") || { echo "ERROR: no input (cancelled, or zenity/DISPLAY unavailable)" >&2; return 2; }
     fi
-    is_uint "$v" || { echo "ERROR: expected a non-negative integer, got: $v" >&2; return 2; }
-    RESOLVED_UINT=$(to_int "$v")
+    is_signed_int "$v" || { echo "ERROR: expected an integer, got: $v" >&2; return 2; }
+    RESOLVED_INT=$(to_signed_int "$v")
     return 0
 }
 
 _add_hours_impl() {
-    resolve_uint_operand "${1:-}" "Enter a duration for the increase in hours." || return $?
+    resolve_int_operand "${1:-}" "Enter a duration for the increase in hours." || return $?
     read_balance
-    local delta=$((RESOLVED_UINT * 3600))
+    local delta=$((RESOLVED_INT * 3600))
     balance_seconds=$((balance_seconds + delta))
     write_state_file "$balance_file" "$balance_seconds"
     log_action "ADDED ${delta}s"
 }
 
 _add_seconds_impl() {
-    resolve_uint_operand "${1:-}" "Enter a duration for the increase in seconds." || return $?
+    resolve_int_operand "${1:-}" "Enter a duration for the increase in seconds." || return $?
     read_balance
-    balance_seconds=$((balance_seconds + RESOLVED_UINT))
+    balance_seconds=$((balance_seconds + RESOLVED_INT))
     write_state_file "$balance_file" "$balance_seconds"
-    log_action "ADDED ${RESOLVED_UINT}s"
+    log_action "ADDED ${RESOLVED_INT}s"
 }
 
-# Shared tail of penalty/subtract: remove up to $1 seconds, clamped so the
-# balance never drops below zero through a penalty. $2 = log verb phrase.
-_subtract_clamped() {
-    local requested=$1 verb=$2 removed
+# Shared tail of penalty/subtract: subtract $1 seconds in full. No clamp —
+# an oversized penalty takes the balance negative and creates debt, to be
+# worked off by later earned time. $2 = log verb phrase.
+_subtract_seconds() {
+    local amount=$1 verb=$2
     read_balance
-    removed=$requested
-    (( balance_seconds > 0 && removed > balance_seconds )) && removed=$balance_seconds
-    (( balance_seconds <= 0 )) && removed=0
-    balance_seconds=$((balance_seconds - removed))
+    balance_seconds=$((balance_seconds - amount))
     write_state_file "$balance_file" "$balance_seconds"
-    if (( removed < requested )); then
-        log_action "$verb $removed (requested $requested, clamped)"
-    else
-        log_action "$verb $requested"
-    fi
+    log_action "$verb ${amount}s"
 }
 
 _penalty_hours_impl() {  # -10 / -100 / penalty-hours N: the ultimatum
     [[ $# -ge 1 ]] || { echo "ERROR: penalty-hours needs a number of hours" >&2; return 2; }
-    is_uint "$1" || { echo "ERROR: expected a non-negative integer, got: $1" >&2; return 2; }
+    is_signed_int "$1" || { echo "ERROR: expected an integer, got: $1" >&2; return 2; }
     local hours requested
-    hours=$(to_int "$1"); requested=$((hours * 3600))
+    hours=$(to_signed_int "$1"); requested=$((hours * 3600))
     warn_ultimatum "$hours"
-    _subtract_clamped "$requested" "Lost"
+    _subtract_seconds "$requested" "Lost"
 }
 
 _subtract_impl() {  # -m: repeatedly prompt "hours / minutes" and subtract the lot
     local total=0 h m
     if (( $# > 0 )); then
         while (( $# >= 2 )); do
-            is_uint "$1" && is_uint "$2" || { echo "ERROR: subtract expects HOURS MINUTES pairs, got: $1 $2" >&2; return 2; }
-            total=$((total + $(to_int "$1") * 3600 + $(to_int "$2") * 60))
+            is_signed_int "$1" && is_signed_int "$2" || { echo "ERROR: subtract expects HOURS MINUTES pairs, got: $1 $2" >&2; return 2; }
+            total=$((total + $(to_signed_int "$1") * 3600 + $(to_signed_int "$2") * 60))
             shift 2
         done
         (( $# == 0 )) || { echo "ERROR: subtract expects HOURS MINUTES pairs" >&2; return 2; }
@@ -640,17 +644,17 @@ _subtract_impl() {  # -m: repeatedly prompt "hours / minutes" and subtract the l
         while true; do
             h=$(prompt_entry "Enter Hours" "Enter hours (leave empty or press Cancel to finish):") || break
             [[ -n $h ]] || break
-            is_uint "$h" || { echo "ERROR: expected a non-negative integer, got: $h" >&2; return 2; }
+            is_signed_int "$h" || { echo "ERROR: expected an integer, got: $h" >&2; return 2; }
             m=$(prompt_entry "Enter Minutes" "Enter minutes:") || m=""
             if [[ -n $m ]]; then
-                is_uint "$m" || { echo "ERROR: expected a non-negative integer, got: $m" >&2; return 2; }
+                is_signed_int "$m" || { echo "ERROR: expected an integer, got: $m" >&2; return 2; }
             else
                 m=0
             fi
-            total=$((total + $(to_int "$h") * 3600 + $(to_int "$m") * 60))
+            total=$((total + $(to_signed_int "$h") * 3600 + $(to_signed_int "$m") * 60))
         done
     fi
-    _subtract_clamped "$total" "REMOVED"
+    _subtract_seconds "$total" "REMOVED"
 }
 
 # ---------------------------------------------------------------------------
@@ -676,10 +680,13 @@ Usage:
   timer add-hours [N]           Add N hours to the balance (prompts if omitted).
                                 Adding to a negative balance pays off debt first.
   timer add-seconds [N]         Add N seconds to the balance (prompts if omitted).
-  timer penalty-hours N         Subtract N hours from the balance (ultimatum,
-                                clamped at 0 — penalties can't create debt).
-  timer subtract [H M ...]      Subtract H:M entries from the balance,
-                                clamped at 0 (prompts repeatedly if no pairs).
+  timer penalty-hours N         Subtract N hours from the balance (ultimatum).
+                                Unclamped: an oversized penalty drives the
+                                balance negative and creates debt.
+  timer subtract [H M ...]      Subtract H:M entries from the balance, also
+                                unclamped (prompts repeatedly if no pairs).
+                                Operands may be negative (add-hours -1 also
+                                works: signed arithmetic throughout).
   timer help                    This text.
 
 Legacy ModifyCounts.sh aliases still work: -h = add-hours, -s = add-seconds,

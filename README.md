@@ -37,10 +37,10 @@ timer stop | restart          Stop / restart the daemon.
 timer add-hours [N]           Add N hours to the balance (prompts if omitted).
                               Adding to a negative balance pays off debt first.
 timer add-seconds [N]         Add N seconds to the balance (prompts if omitted).
-timer penalty-hours N         Subtract N hours (the ultimatum). Penalties
-                              clamp at 0: you can't lose time you haven't
-                              earned — debt only comes from negative mode.
-timer subtract [H M ...]      Subtract H:M entries, clamped the same way.
+timer penalty-hours N         Subtract N hours (the ultimatum). Unclamped:
+                              penalizing yourself beyond your balance drives
+                              it negative and creates debt.
+timer subtract [H M ...]      Subtract H:M entries, also unclamped.
 timer help                    Full help.
 ```
 
@@ -70,7 +70,10 @@ No app gets closed and no recharge dialog ambushes you while negative mode
 is on; the debt just accumulates in the balance. It's recorded honestly and
 permanently, and the hours you earn later pay it off first: `timer
 add-hours 1` against a balance of `-00:20:00` leaves `-00:19:...` worth of
-debt worked off, not a fresh hour to spend. The panel shows a `(negative)`
+debt worked off, not a fresh hour to spend. Penalties work the same way:
+`timer penalty-hours 2` against a balance of one hour leaves `-01:00:00` of
+debt (operands are signed, so even `timer add-hours -1` does this). The
+panel shows a `(negative)`
 marker while the mode is on so the state is never invisible. The mode flag
 lives with the rest of the state (it survives reboots) — flip it off when
 the guest leaves.
