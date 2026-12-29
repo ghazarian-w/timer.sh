@@ -1,0 +1,42 @@
+#!/bin/bash
+
+CONSOLE_FLAG="/tmp/external_console_tracking.flag"
+LAST_ACTIVE_FILE="/tmp/.timer_last_active"
+TIMER_LOCK="/tmp/.entertainment_timer.lock"
+MAX_AGE=90
+
+# Check if main timer is running (using our lock file)
+if flock -n "$TIMER_LOCK" -c true 2>/dev/null; then
+    echo "🔴"
+    exit 1
+fi
+
+# Check if we have recent activity
+if [[ ! -f "$LAST_ACTIVE_FILE" ]]; then
+    echo "🟡"
+    exit 1
+fi
+
+read -r timestamp app < <(awk -F: '{print $1, $2}' "$LAST_ACTIVE_FILE")
+current_time=$(date +%s)
+age=$((current_time - timestamp))
+
+if (( age > MAX_AGE )); then
+    echo "🟡"
+    exit 1
+fi
+
+case "$app" in
+    Console)
+    echo "🎮"
+    exit 0;;
+    MPlayer|MPV)
+    echo "🎬"
+    exit 0;;
+    YouTube)
+    echo "▶️"
+    exit 0;;
+    *)
+    echo "🟢"
+    exit 0;;
+esac

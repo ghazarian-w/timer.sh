@@ -1,6 +1,6 @@
 ###Folders and locations
-export SFo="/home/$USER/bin"
-export RFo="/home/$USER/Ressources"
+export SFo="$HOME/bin"
+export RFo="$HOME/Ressources"
 
 ###files to consult or log
 export countFile="$RFo/count"
